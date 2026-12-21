@@ -247,7 +247,10 @@ interceptor_node_relative_imm_ukf:
       # max(|v_z|, 2 m/s) * r_xy / |dz|, floored at arrival_axial_floor. 0 disables each.
       terminal_arrival_margin: 1.4  # x, arrival vertical-speed margin over dz/t_go; 0 = law (1) off
       terminal_arrival_range: 35.0  # m, engagement radius of the arrival laws
-      arrival_axial_margin: 0.0  # x, gain of the axial cap; 0 = cap off
+      # x, gain of the vertical-reachability cap: the closing speed is capped at this times the realized
+      # climb rate times r_xy / |dz|, so both channels can null the height error by arrival; binds only
+      # where the sight line is steep (r_xy / |dz| small); 0 = cap off
+      arrival_axial_margin: 1.15
       arrival_axial_floor: 4.0  # m/s, the axial cap never slows the closure below this
       # [LESO profile] Image-size speed cap, camera- and target-independent: the cap is
       # max(visual_speed_floor, slope * range), closing speed allowed per metre of range. imm_ukf backend: the node
