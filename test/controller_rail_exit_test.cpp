@@ -13,10 +13,12 @@
 // Part 2 covers the ground-launch-only guidance: the legacy lateral law's form during the
 // observer's launch quarantine, and the observer's two azimuth floors.
 //
-// Build and run (one line; no -march=native / -mfma / -ffast-math - FMA contraction changes the hash):
-//   g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -I/usr/include/eigen3 test/controller_rail_exit_test.cpp -o /tmp/rail_exit && /tmp/rail_exit
-// Record mode re-baselines the table against the source it is built with - only with a deliberate reason:
-//   g++ -std=c++17 -O2 -I/usr/include/eigen3 -DRAIL_EXIT_HEAD_GOLDEN test/controller_rail_exit_test.cpp -o /tmp/rail_exit_head && /tmp/rail_exit_head --record > test/rail_exit_golden.h
+// Build and run (one line; the package's own flags, the ones the stack table was recorded with;
+// no -march=native / -mfma / -ffast-math, FMA contraction changes the hash):
+//   g++ -std=gnu++17 -O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter -Werror -I/usr/include/eigen3 test/controller_rail_exit_test.cpp -o /tmp/rail_exit && /tmp/rail_exit
+// Record mode re-baselines the table against the source it is built with, built with the flags
+// above - only with a deliberate reason:
+//   g++ -std=gnu++17 -O3 -DNDEBUG -I/usr/include/eigen3 -DRAIL_EXIT_HEAD_GOLDEN test/controller_rail_exit_test.cpp -o /tmp/rail_exit_head && /tmp/rail_exit_head --record > test/rail_exit_golden.h
 #include "../src/advanced_hybrid_controller.h"
 #include "../src/leso_guidance.h"
 
@@ -256,7 +258,7 @@ namespace
             }
             const Eigen::Vector3d a_world(12.0 * std::sin(0.7 * i * kDt), 5.0 * std::cos(0.9 * i * kDt),
                                           20.0 - 2.0 * i * kDt);
-            const leso::LesoOutput out = stack.step(t, kDt, a_world, 1.3, 60.0, 5.0 + 3.0 * i * kDt);
+            const leso::LesoOutput out = stack.step(t, kDt, a_world, 60.0, 5.0 + 3.0 * i * kDt);
             const double row[kLesoValues] = {
                 out.valid ? 1.0 : 0.0, out.a_az, out.a_el, out.att, out.lam_az, out.lam_el,
                 out.x2_az_f, out.x2_el_f, out.eta, out.eta_ema, out.b0, out.eta_meas};
@@ -415,8 +417,10 @@ namespace
             configured.set_launch_boost(4.0, 5.0, 2.0);
             require(!configured.ground_launch(), "configuring the boost does not latch the gate: begin_ground_launch does");
             // ...so an airborne mission keeps the former quarantine law even with the LESO backend
-            // and a finite ownship speed: everything the gate needs but the ground launch
-            const double legacy = legacy_n_eff(60.0) * 12.0 * 0.05 + dither(40 * kDt + 9 * kDt);
+            // and a finite ownship speed: everything the gate needs but the ground launch.
+            // (No dither in it: the leso backend runs none since 2026-12-21 - it gave the
+            // IMM-UKF's scale a parallax baseline, which that backend no longer reads.)
+            const double legacy = legacy_n_eff(60.0) * 12.0 * 0.05;
             require(near(lateral_command(airborne, launch_tick(40, 16.0, 60.0, 0.05)), legacy),
                     "an airborne mission runs the former quarantine law with the backend and a speed given");
             require(near(lateral_command(configured, launch_tick(40, 16.0, 60.0, 0.05)), legacy),
@@ -432,9 +436,9 @@ namespace
                         const Inputs in = launch_tick(40, speed, range, los_rate);
                         const double a_rail = lateral_command(c, in);
                         const double v_pn = std::min(60.0, std::max(12.0, speed));
-                        const double expected = 5.0 * v_pn * los_rate + dither(t_last);
+                        const double expected = 5.0 * v_pn * los_rate;       // no dither on the leso backend
                         require(near(a_rail, expected),
-                                "ground-launch quarantine: lateral command must be N x closing speed x LOS rate (+ dither)");
+                                "ground-launch quarantine: lateral command must be N x closing speed x LOS rate");
                         Inputs legacy = in;
                         legacy.leso.backend = false;
                         AdvancedHybridController c2 = launch_controller();
@@ -445,21 +449,23 @@ namespace
                     }
                 }
             }
-            // the floors: v_pn never below v_pn_ref nor above v_des
+            // the floors: v_pn never below v_pn_ref nor above v_des. (The leso backend's law
+            // carries no dither since 2026-12-21 - it gave the IMM-UKF's scale a parallax baseline,
+            // which that backend no longer reads; the former law, backend flag off, still does.)
             {
                 AdvancedHybridController c = launch_controller();
                 Inputs in = launch_tick(40, 2.0, 60.0, 0.05);
-                require(near(lateral_command(c, in), 5.0 * 12.0 * 0.05 + dither(t_last)),
+                require(near(lateral_command(c, in), 5.0 * 12.0 * 0.05),
                         "the PN speed is floored at v_pn_ref");
                 // ...the craft's closing speed ALONG the LOS (a side component does not count),
                 // and never above v_des (60 here)
                 AdvancedHybridController side = launch_controller();
                 Inputs oblique = launch_tick(40, 16.0, 60.0, 0.05);
                 oblique.v_own = Eigen::Vector3d(12.0, 16.0, 8.0);
-                require(near(lateral_command(side, oblique), 5.0 * 16.0 * 0.05 + dither(t_last)),
+                require(near(lateral_command(side, oblique), 5.0 * 16.0 * 0.05),
                         "the PN speed is the closing speed along the LOS, not the horizontal speed");
                 AdvancedHybridController capped = launch_controller();
-                require(near(lateral_command(capped, launch_tick(40, 70.0, 60.0, 0.05)), 5.0 * 60.0 * 0.05 + dither(t_last)),
+                require(near(lateral_command(capped, launch_tick(40, 70.0, 60.0, 0.05)), 5.0 * 60.0 * 0.05),
                         "the PN speed is capped at v_des");
             }
             // controller.v_pn_ref above controller.v_des (a low-speed run with the packaged 12 m/s):
@@ -478,10 +484,10 @@ namespace
                 launched.set_launch_boost(4.0, 5.0, 2.0);
                 launched.begin_ground_launch();
                 require(near(lateral_command(launched, launch_tick(40, 2.0, 60.0, 0.05)),
-                             5.0 * 10.0 * 0.05 + dither(t_last)),
+                             5.0 * 10.0 * 0.05),
                         "launch law: the v_pn_ref floor cannot lift the PN speed above v_des");
                 require(near(lateral_command(launched, launch_tick(40, 30.0, 60.0, 0.05)),
-                             5.0 * 10.0 * 0.05 + dither(t_last)),
+                             5.0 * 10.0 * 0.05),
                         "launch law: a closing speed above both is still capped at v_des");
             }
         }
@@ -498,20 +504,20 @@ namespace
             // the node's switch restores the former law on the same controller
             AdvancedHybridController switched = launch_controller();
             switched.set_ground_launch_pn(false);
-            require(near(lateral_command(switched, in), legacy_value),
+            require(near(lateral_command(switched, in), legacy_n_eff(60.0) * 12.0 * 0.05),
                     "controller.ground_launch_pn off must restore the former law");
             switched.set_ground_launch_pn(true);
-            require(near(lateral_command(switched, in), 5.0 * 16.0 * 0.05 + dither(t_last)),
+            require(near(lateral_command(switched, in), 5.0 * 16.0 * 0.05),
                     "controller.ground_launch_pn on engages the ground-launch law again");
             // a non-finite ownship speed cannot reach the gate: compare past the boost's timeout
-            const double legacy_late = legacy_n_eff(60.0) * 12.0 * 0.05 + dither(259 * kDt);
+            const double legacy_late = legacy_n_eff(60.0) * 12.0 * 0.05;       // on the leso backend: no dither
             AdvancedHybridController c_nan = launch_controller();
             Inputs nan_speed = in;
             nan_speed.v_own = Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 16.0, 8.0);
             require(near(lateral_command(c_nan, nan_speed, 250), legacy_late),
                     "a non-finite ownship speed must leave the former law in place");
             AdvancedHybridController c_ok = launch_controller();
-            require(near(lateral_command(c_ok, in, 250), 5.0 * 16.0 * 0.05 + dither(259 * kDt)),
+            require(near(lateral_command(c_ok, in, 250), 5.0 * 16.0 * 0.05),
                     "a finite ownship speed engages the ground-launch law past the boost's end too");
         }
 
@@ -722,18 +728,18 @@ namespace
             from_rest.set_launch_boost(4.0, 5.0, 2.0);
             from_rest.begin_standing_start();
             require(near(lateral_command(from_rest, launch_tick(40, 0.0, 60.0, 0.05)),
-                         5.0 * 12.0 * 0.05 + dither(t_last)),
+                         5.0 * 12.0 * 0.05),
                     "a standing start at rest commands N x v_pn_ref x LOS rate");
             AdvancedHybridController moving = flight_controller();
             moving.set_launch_boost(4.0, 5.0, 2.0);
             moving.begin_standing_start();
             require(near(lateral_command(moving, launch_tick(40, 16.0, 60.0, 0.05)),
-                         5.0 * 16.0 * 0.05 + dither(t_last)),
+                         5.0 * 16.0 * 0.05),
                     "...and N x its own closing speed x LOS rate once it is faster than v_pn_ref");
             AdvancedHybridController last = flight_controller();
             last.set_launch_boost(4.0, 5.0, 2.0);
             last.begin_standing_start();
-            const double legacy = legacy_n_eff(60.0) * 12.0 * 0.05 + dither(t_last);
+            const double legacy = legacy_n_eff(60.0) * 12.0 * 0.05;      // the former law as the leso backend runs it: no dither
             require(lateral_command(last, launch_tick(40, 0.0, 60.0, 0.05)) > legacy,
                     "the former law (what an airborne mission runs) under-commands a craft at rest");
         }
@@ -753,8 +759,15 @@ int main(int argc, char** argv)
                         "// source it was built with (the committed table: the source before the held-only boost\n"
                         "// refactor, commit 948629b, through a copy of this harness adapted to that source's API; its\n"
                         "// held path and observer stack are bit-identical to 0a37aaa, where the held and observer\n"
-                        "// tables were first recorded). Do not edit by hand; do not build the test with\n"
-                        "// -march=native, -mfma or -ffast-math (FMA contraction changes the hash).\n"
+                        "// tables were first recorded). kLesoStack was re-recorded on 2026-12-21 for the width-free\n"
+                        "// stack (b0 from the scale-free range, the expansion estimator fed in the launch\n"
+                        "// quarantine, nothing measured in it), built with the package's flags (-O3 -DNDEBUG), and\n"
+                        "// again that afternoon for the azimuth clamp's order (the kinematic factor now sits\n"
+                        "// inside the clamp: rounding on every tick, a_lat_max x att instead of a_lat_max x\n"
+                        "// cos(el) x att where the channel saturates);\n"
+                        "// kAirborne and kHeldBoost are the 948629b tables unchanged. Do not edit by hand;\n"
+                        "// do not build the test with -march=native, -mfma or -ffast-math (FMA contraction\n"
+                        "// changes the hash).\n"
                         "//   kAirborne : an engagement with no boost armed (an airborne handover)\n"
                         "//   kHeldBoost: the held boost with no accelerometer reading (its speed fallback ends it)\n"
                         "//   kLesoStack: the observer stack, no ground launch\n#pragma once\n#include <cstddef>\n#include <cstdint>\n\n"

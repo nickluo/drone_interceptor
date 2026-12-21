@@ -41,7 +41,7 @@ FAKE_BBOX_PUBLISHER = ROOT / "test" / "fake_bbox_publisher.py"
 NOT_NODE_PARAMETERS = {"physics.drag_coeff", "perception.bbox_pos_std_dev", "perception.bbox_size_std_dev"}
 
 # type may nest angle brackets (std::vector<double>)
-DECLARE = re.compile(r'declare_parameter<((?:[^<>]|<[^<>]*>)*)>\s*\(\s*"([^"]+)"\s*,\s*(.*?)\)\s*;', re.S)
+DECLARE = re.compile(r'declare_parameter<((?:[^<>]|<[^<>]*>)*)>\s*\(\s*"([^"]+)"\s*,\s*(.*?)\)\s*;')
 # struct member with a numeric / boolean default: "double name = value;" / "bool name = value;"
 MEMBER = re.compile(r'^\s*(?:double|bool|int)\s+(\w+)\s*=\s*([^;]+);', re.M)
 
@@ -68,6 +68,12 @@ def struct_defaults():
     body = text[text.index("struct LesoParams {"):]
     body = body[:body.index("\n};")]
     return {m.group(1): m.group(2).strip() for m in MEMBER.finditer(body)}
+
+
+def strip_comments(text):
+    """The code without // and /* */ comments (string literals are left alone: none of the
+    patterns the tests look for is quoted in them except where a test says so)."""
+    return re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", text), flags=re.S)
 
 
 def flatten(node, prefix=""):
@@ -595,9 +601,11 @@ class LesoParamsConsistencyTest(unittest.TestCase):
                       *MISSION_ONLY}
     # Keys whose value in the profile is the REAL machine's and cannot equal the simulator's
     # (2026-12-07, the user's values): the mission must still write the simulator's own value for
-    # each, so that the real one never reaches a simulator flight.
+    # each, so that the real one never reaches a simulator flight. (estimation.w_guess is the
+    # IMM-UKF's range scale: the mission writes it for imm_ukf flights alone; the leso backend
+    # reads no width, test_the_leso_backend_reads_no_width.)
     REAL_MACHINE_ONLY = {
-        "estimation.w_guess": "the target's effective visual width: the AirSim balloon's there, the real target's here",
+        "estimation.w_guess": "the target's effective visual width, the IMM-UKF's range scale: the AirSim balloon's there, the real target's here",
         "leso.aim_drop_m": "where the hit point sits below the box centre: 0.20 for the balloon the simulator scores "
                            "at its pawn origin (user, 2026-12-08: 0.1 for the real target)",
     }
@@ -607,9 +615,9 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         (2026-12-07) - and since 2026-12-14 that is guaranteed by the mission script writing none
         of them: drone_interceptor's tuning is this file's and nothing else (user decision). The
         mission writes only the simulator's sensors (a bias-free IMU: imu_bias zeroed; the image
-        it delivers: the camera), the simulator's balloon (estimation.w_guess, frozen there;
-        leso.aim_drop_m) and what it decides per run (controller.v_des through --guidance-speed,
-        the handover's standing start, the diagnostics topic). Until that day it rewrote the
+        it delivers: the camera), the simulator's balloon (estimation.w_guess, frozen there,
+        for imm_ukf flights; leso.aim_drop_m) and what it decides per run (controller.v_des
+        through --guidance-speed, the handover's standing start, the diagnostics topic). Until that day it rewrote the
         leso.* block, the gimbal window, the heading-rate limit and more from its own code, and
         this test had to compare the two copies."""
         if not MISSION_SCRIPT.is_file():
@@ -862,6 +870,267 @@ class LesoParamsConsistencyTest(unittest.TestCase):
             self.assertIsNotNone(match, f"{option} is no longer declared with an int default")
             self.assertEqual(int(match.group(1)), camera[key],
                              f"{option}: the publisher's default must be the profile's camera.{key}")
+
+    # ---- the leso backend reads no width and no width-scaled state (2026-12-21) --------------------
+    #
+    # With guidance.backend = leso the published command and the capture / dropout decisions must
+    # not depend on estimation.w_guess, on the IMM-UKF state it scales, or on a box size in
+    # pixels. What guards it: the stack has no width at all; the node builds the guidance's view
+    # of the target in one marked block (the measured sight line at the scale-free range), and
+    # after that block nothing the control timer hands on reads the estimator's state; the
+    # controller's pixel gates sit behind the backend flag.
+    GUIDANCE_BEGIN = "// [guidance-state:begin]"
+    GUIDANCE_END = "// [guidance-state:end]"
+    CONTROLLER_H = ROOT / "src" / "advanced_hybrid_controller.h"
+    RECORDER = ROOT / "tools" / "airsim_diag" / "recorder.py"
+
+    def function_text(self, name):
+        """The definition of InterceptorNodeRelativeIMMUKF::<name> in the node's .cpp."""
+        text = NODE_CPP.read_text()
+        start = text.index(f"\nvoid InterceptorNodeRelativeIMMUKF::{name}(")
+        end = text.find("\nvoid InterceptorNodeRelativeIMMUKF::", start + 1)
+        return text[start:end if end > 0 else len(text)]
+
+    def test_the_stack_has_no_width(self):
+        stack = strip_comments(LESO_H.read_text())
+        for gone in ("L_nom", "b0_source", "B0Source", "sft_bpx_on", "sft_bpx_ok_", "use_estimator_width"):
+            self.assertNotIn(gone, stack, f"leso_guidance.h still carries {gone}: the stack must not know a width")
+        members = struct_defaults()
+        for name in ("range_window_s", "sft_range_on"):
+            self.assertIn(name, members, f"LesoParams::{name}")
+        step = re.search(r"(?s)LesoOutput step\(([^)]*)\)", stack)
+        self.assertIsNotNone(step, "LesoStack::step")
+        self.assertEqual([argument.strip().split()[-1] for argument in step.group(1).split(",")],
+                         ["t_now", "dt", "a_world", "v_des_cruise", "vc_own"],
+                         "LesoStack::step takes the time, the step, the ownship acceleration, the cruise "
+                         "speed and the ownship closing speed - no width")
+        # the observer's input scale is 1 / the scale-free range and nothing else
+        self.assertIn("const double b0 = range_valid_ ? clamp(1.0 / std::max(range_sf_, 1e-3), 0.005, 2.0) : 0.0;", stack)
+        # the azimuth clamp bounds the command as given out: the kinematic factor inside the clamp, the
+        # attenuations outside (a_lat_max x cos(el) x att until 2026-12-21: 9 m/s^2 at 60 deg)
+        self.assertIn("return clamp((a_pn + a_dff + a_sm) * scale, -p_.a_lat_max, p_.a_lat_max);", stack)
+        self.assertIn("const double kinematic = p_.az_zenith_cos2 ? clamp(std::cos(el) * std::cos(el), 0.0, 1.0)", stack)
+        self.assertIn(": clamp(std::cos(el), 0.0, 1.0);", stack)
+        self.assertIn("out.a_az = channelCmd(x2_az_f_, az_.dHat(), eta, b0, vc_own, kinematic,", stack)
+        self.assertIn("&out.a_pn_az, &out.a_bias_az) * out.att;", stack)
+        self.assertIn("out.a_el = channelCmd(x2_el_f_, el_.dHat(), eta, b0, vc_own, 1.0) * att_el;", stack)
+        self.assertNotIn("out.a_az *=", stack)
+        # the range is the closing speed over the expansion, measured only once the launch
+        # quarantine is over, with a fresh fit, a positive expansion and a closing speed at the
+        # floor; it exists from the first measurement on - there is one flag, no second one for
+        # "formed but not trusted" (nothing is ever formed during the quarantine)
+        self.assertIn("range_measured_ = !quarantined && fresh && std::isfinite(eta) && eta > 0.0 && vc >= p_.vc_own_floor;", stack)
+        self.assertIn("const bool quarantined = p_.quarantine_s > 0.0 && t_now - t_reset_ < p_.quarantine_s;", stack)
+        self.assertIn("updateRange(t_now, dt, eta, vc_own, slope_eta, quarantined);", stack)
+        self.assertIn("if (range_measured_) {", stack)
+        self.assertEqual(stack.count("range_valid_ = true;"), 1, "the range becomes valid in the measurement branch alone")
+        self.assertEqual(stack.count("range_valid_ = false;"), 1, "the range is dropped in reset alone")
+        for gone in ("range_formed_", "range_trusted_"):
+            self.assertNotIn(gone, stack, f"{gone} is retired: one flag decides")
+        self.assertIn("const double vc = (std::isfinite(vc_own) && vc_own > 0.0) ? vc_own : 0.0;", stack)
+        self.assertIn("range_raw_ = vc / eta;", stack)
+
+    def test_the_guidance_state_block_is_the_leso_backend_s_only_source(self):
+        raw = self.function_text("control_timer_callback")
+        for mark in (self.GUIDANCE_BEGIN, self.GUIDANCE_END):
+            self.assertEqual(raw.count(mark), 1, f"control_timer_callback must carry {mark} exactly once")
+        self.assertLess(raw.index(self.GUIDANCE_BEGIN), raw.index(self.GUIDANCE_END))
+        timer = strip_comments(raw)
+        block = strip_comments(raw[raw.index(self.GUIDANCE_BEGIN):raw.index(self.GUIDANCE_END)])
+        after = strip_comments(raw[raw.index(self.GUIDANCE_END):])
+        # the block itself: the estimator's state goes in only as the imm_ukf backend's default...
+        self.assertIn("Eigen::Vector3d r_guid = r_imm;", block)
+        self.assertIn("double range_guid = r_imm.norm();", block)
+        # ...and the leso backend replaces it with the measured sight line and the scale-free range
+        for fragment in ("if (leso_backend_) {",
+                         "lout = leso_dbg_;",
+                         "range_guid = lout.range_valid ? lout.range_sf : leso::kRangeUnknown;",
+                         "if (lout.valid) {\n            az_guid = lout.lam_az;\n            el_guid = lout.lam_el;",
+                         "r_guid = range_guid * leso::losRAz(az_guid, el_guid);",
+                         "v_guid.setZero();",
+                         "closing_guid = std::max(lout.vc_own, 0.0);"):
+            self.assertIn(fragment, block, f"the guidance-state block lost: {fragment!r}")
+        # after it: nothing the guidance could hand on reads the width-scaled state
+        for token in ("cache.r_est", "cache.v_est", "w_guess_", "freeze_width_"):
+            self.assertNotIn(token, after, f"{token} is read after the guidance-state block")
+        allowed = {"cache.valid ? estimator_->imm_ukf->x(9) : -1.0, (int)captured_);",
+                   "if (estimator_ && estimator_->initialized) {",
+                   "const Eigen::VectorXd xs = estimator_->imm_ukf->x;",
+                   "std::lock_guard<std::mutex> lock(estimator_mtx_);"}
+        lock_line = re.compile(r"std::lock_guard<std::mutex> \w+\(estimator_mtx_\);")
+        for line in after.splitlines():
+            if "estimator_" in line and not lock_line.fullmatch(line.strip()):
+                self.assertIn(line.strip(), allowed,
+                              f"the estimator is read after the guidance-state block outside the debug array: {line.strip()!r}")
+        # what the controller and the node's own decisions are given
+        call = re.search(r"(?s)controller_->compute_control\((.*?)\);", timer)
+        self.assertIsNotNone(call, "the compute_control call")
+        arguments = call.group(1)
+        for name in ("los_az,", "r_guid,", "v_guid,", "el_guid,", "cache.bbox_size,", "leso_in,"):
+            self.assertIn(name, arguments, f"compute_control is no longer given {name}")
+        self.assertLess(arguments.index("r_guid,"), arguments.index("v_guid,"))
+        self.assertLess(arguments.index("v_guid,"), arguments.index("el_guid,"))
+        self.assertIn("leso_in.range_valid = range_valid_guid;", timer)
+        # the decisions of the timer: range and closing speed through the block's names
+        self.assertIn("min_range_seen_ = std::min(min_range_seen_, range_guid);", timer)
+        self.assertIn("(range_guid < capture_range ||", timer)
+        self.assertIn("const double v_seed = closing_guid;", timer)
+        self.assertIn("last_good_range_ = range_guid;", timer)
+        self.assertIn("const bool overshot = std::abs(los_az) > (M_PI / 2.0);", timer)
+        self.assertIn("const double los_az = wrapAngle(az_guid - az_bore);", timer)
+        # the launch quarantine's bearing: the measured sight line carried at its measured rates
+        self.assertIn("az_guid = wrapAngle(cache.los_az_world + cache.los_rate * delay);", block)
+        self.assertIn("el_guid = cache.los_el + cache.los_el_rate * delay;", block)
+        # ...and the imm_ukf backend's delay advance does not touch the leso backend's cache
+        self.assertIn("if (cache.has_bbox && !leso_backend_) {", timer)
+        # the observer is stepped without a width
+        self.assertRegex(timer, r"(?s)leso_\.step\(\s*t_now, dt_leso, a_world_now,\s*this->get_parameter\(\"controller\.v_des\"\)\.as_double\(\), vc_own\);")
+        # the target-axial feed-forward (the estimator's relative velocity) is the imm_ukf backend's
+        self.assertIn("if (!leso_backend_ && target_axial_feedforward_limit_ > 0 && cache.has_bbox", timer)
+
+    def test_the_fly_through_detector_anchors_on_a_grown_box_on_the_leso_backend(self):
+        """The node's fly-through capture arms on min_vision_range_ < 15 m. On the leso backend no width turns
+        pixels into a range, so the anchor is the box's growth over the last second (a ratio: no width) - not
+        the scale-free range alone, which dips when the tracker's box steps (two false captures on 2026-12-21)."""
+        timer = strip_comments(self.function_text("control_timer_callback"))
+        limits = strip_comments((ROOT / "src" / "guidance_limits.h").read_text())
+        self.assertIn("bool range_reopened = has_frozen_cmd_ && min_vision_range_ < 15.0 &&", timer)
+        # ...and on the leso backend the reopen must last kReopenHoldS (the scale-free range jumps near a pass)
+        self.assertRegex(timer, r"if \(leso_backend_\)\s+range_reopened = reopen_persisted\(range_reopened, now\.seconds\(\), reopen_since_\);")
+        self.assertIn("inline constexpr double kReopenHoldS = 0.4;", limits)
+        self.assertIn("? terminal_vision_range_grown(min_vision_range_, range_guid, cache.bbox_size,", timer)
+        self.assertIn("bbox_one_second_ago(now.seconds()))", timer)
+        self.assertIn(": terminal_vision_range_minimum(", timer)
+        self.assertNotIn("? std::min(min_vision_range_, range_guid)", timer,
+                         "the scale-free range alone must not anchor the fly-through detector")
+        # the box is remembered per frame, and the memory is cleared where the anchor is
+        self.assertIn("if (cache.update_time != bbox_history_stamp_) {", timer)
+        node = strip_comments(NODE_CPP.read_text())
+        self.assertGreaterEqual(node.count("bbox_history_n_ = 0;"), 2, "cleared where min_vision_range_ is (both resets)")
+        self.assertGreaterEqual(node.count("min_vision_range_ = 1e9;"), node.count("bbox_history_n_ = 0;"))
+        self.assertGreaterEqual(node.count("reopen_since_ = -1.0;"), 2, "cleared where min_vision_range_ is (both resets)")
+        self.assertIn("inline constexpr double kTerminalBoxGrowth = 1.8;", limits)
+        self.assertIn("bbox_now >= kTerminalBoxGrowth * bbox_one_second_ago;", limits)
+        header = strip_comments((ROOT / "src" / "interceptor_node_relative_imm_ukf.h").read_text())
+        self.assertIn("double bbox_one_second_ago(double t_now) const;", header)
+
+    def test_the_observer_is_fed_the_measured_sight_line(self):
+        bbox = strip_comments(self.function_text("bbox_callback"))
+        self.assertNotIn("leso_use_est_los_", bbox)
+        self.assertNotIn("r_est(2) -= leso_aim_drop_", bbox,
+                         "the aim offset must not be applied to the estimator's width-scaled vector")
+        self.assertRegex(bbox, r"leso_\.visionUpdate\(\s*lam_az_feed,\s*lam_el_feed,\s*s,\s*cam_fx_,\s*t_now,")
+        # ...aimed below the box centre on the measured sight line at the scale-free range
+        self.assertIn("Eigen::Vector3d aimed = leso::losRAz(los_az_world, los_el) * leso_.rangeSf();", bbox)
+        self.assertIn("aimed(2) -= leso_aim_drop_;", bbox)
+        self.assertIn("lam_az_feed = std::atan2(aimed(1), aimed(0));", bbox)
+        # a frame without a box: the measured sight line carried at its measured rates (the leso
+        # backend), and those rates are not fed by such frames
+        self.assertIn("los_az_world = leso_raw_az_ + los_rate_ema_ * age;", bbox)
+        self.assertIn("const bool measured_frame = !leso_backend_ || bbox_ok;", bbox)
+        self.assertIn("if (has_prev_los_ && measured_frame) {", bbox)
+        for gone in ("use_estimator_los", "leso_use_est_los_"):
+            self.assertNotIn(gone, strip_comments(NODE_CPP.read_text()), f"{gone} is retired")
+            self.assertNotIn(gone, strip_comments((ROOT / "src" / "interceptor_node_relative_imm_ukf.h").read_text()),
+                             f"{gone} is retired")
+
+    def test_the_width_prior_reaches_the_estimator_and_the_imm_ukf_backend_only(self):
+        code = strip_comments(NODE_CPP.read_text())
+        uses = [line.strip() for line in code.splitlines() if "w_guess_" in line]
+        self.assertGreaterEqual(len(uses), 6)
+        for line in uses:
+            self.assertRegex(line, r"RelativeIMMUKFEstimator>\(|lock_width\(w_guess_\)|"
+                                   r'w_guess_ = this->get_parameter\("estimation\.w_guess"\)|'
+                                   r"image_speed_gain_px\(slope, cam_fx_, w_guess_\)|"
+                                   r'"= %\.6g px\*m/s over a %\.6g m/s floor", slope, cam_fx_, w_guess_, gain, floor\);',
+                             f"estimation.w_guess is read where it should not be: {line!r}")
+        # the per-pixel gain is derived in the imm_ukf branch alone
+        image_cap = code[code.index('if (this->get_parameter("guidance.backend").as_string() == "leso") {'):]
+        image_cap = image_cap[:image_cap.index("controller_->set_visual_speed_gain(gain, floor);")]
+        self.assertRegex(image_cap, r'(?s)== "leso"\) \{\s*.*?gain = 0\.0;.*?\} else if \(slope > 0\.0\) \{\s*'
+                                     r'const double derived = image_speed_gain_px\(slope, cam_fx_, w_guess_\);')
+
+    def test_the_leso_backend_s_parameters(self):
+        decl = declared()
+        profile = dict(leaves(yaml.safe_load(YAML.read_text())
+                              ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
+        for gone in ("leso.b0_source", "leso.use_estimator_los", "leso.sft_bpx_on"):
+            self.assertNotIn(gone, decl, f"{gone} is retired")
+            self.assertNotIn(gone, profile, f"{gone} is retired")
+        members = struct_defaults()
+        for name in ("leso.range_window_s", "leso.sft_range_on"):
+            self.assertIn(name, decl, f"{name} must be declared")
+            self.assertIn(name, profile, f"{name} belongs in the profile")
+            self.assertEqual(as_number(decl[name][1]), as_number(members[name.split(".")[1]]),
+                             f"{name}: the declared default must equal the struct's")
+        for name in ("controller.quarantine_speed_ceiling", "controller.terminal_speed_range"):
+            self.assertIn(name, decl, f"{name} must be declared")
+            self.assertIn(name, profile, f"{name} belongs in the profile")
+            self.assertIsNotNone(as_number(decl[name][1]), name)
+            self.assertGreaterEqual(as_number(decl[name][1]), 0.0, name)
+        self.assertAlmostEqual(profile["leso.range_window_s"], as_number(members["range_window_s"]), places=9)
+        self.assertAlmostEqual(profile["leso.sft_range_on"], as_number(members["sft_range_on"]), places=9)
+        # the profile's two speed-law settings: the launch ceiling below the cruise ceilings the
+        # scenarios fly, the floor's range gate beyond where the turn cap reaches the floor
+        self.assertGreater(profile["controller.quarantine_speed_ceiling"], profile["controller.terminal_speed_floor"])
+        self.assertLess(profile["controller.quarantine_speed_ceiling"], 20.0)
+        self.assertGreater(profile["controller.terminal_speed_range"], 27.0)
+        self.assertEqual(profile["guidance.backend"], "leso")
+
+    def test_the_controller_s_pixel_gates_are_the_imm_ukf_backend_s(self):
+        control = strip_comments(self.CONTROLLER_H.read_text())
+        self.assertIn("const bool scale_free = leso.backend;", control)
+        self.assertIn("const bool range_known = !scale_free || leso.range_valid;", control)
+        self.assertNotIn("range_formed", control, "one flag decides whether the range is in hand")
+        # the flag defaults to the imm_ukf backend's: it off on that backend changes nothing
+        self.assertRegex(control, r"(?s)struct\s+LesoInput\s*\{.*?bool\s+range_valid\s*=\s*true;")
+        # the pixel image cap, the pixel floor gate and the dither sit behind the backend flag
+        self.assertRegex(control, r"(?s)if \(!scale_free\) \{\s*if \(visual_speed_gain_ > 0 && bbox_size > 0\)\s*"
+                                  r"v_des_eff = std::min\(v_des_eff,\s*std::max\(visual_speed_floor_, visual_speed_gain_ / bbox_size\)\);")
+        self.assertEqual(control.count("visual_speed_gain_ / bbox_size"), 1)
+        self.assertRegex(control, r"(?s)if \(scale_free\) \{\s*v_des_eff = terminal_speed_floor_cap_observable\(.*?"
+                                  r"\} else \{\s*v_des_eff = terminal_speed_floor_cap\(")
+        self.assertEqual(control.count("terminal_speed_floor_cap("), 1)
+        self.assertRegex(control, r"if \(dither_amp_ > 0\.0 && !scale_free && r_norm > dither_min_range_")
+        # the leso backend's laws
+        self.assertIn("if (range_known) {\n            v_des_eff = std::min(v_des_eff, turn_radius_cap_factor_", control)
+        self.assertIn("} else if (quarantine_speed_ceiling_ > 0.0) {", control)
+        self.assertIn("v_des_eff = std::min(v_des_eff, quarantine_speed_ceiling_);", control)
+        self.assertIn("std::max(visual_speed_floor_, visual_speed_slope_ * r_norm)", control)
+        self.assertIn("range_known && terminal_speed_range_ > 0.0 && r_norm <= terminal_speed_range_,", control)
+        self.assertIn("const bool launch_floor = scale_free && !leso.active;", control)
+        # every other range comparison goes through the gate, infinite while the range is unknown
+        # the two direct comparisons left: the imm_ukf backend's dither range gate (behind
+        # !scale_free) and the leso backend's floor gate (behind range_known, on the same line)
+        comparisons = sorted(set(re.findall(r"\br_norm\s*[<>]=?\s*[A-Za-z_][A-Za-z_0-9]*", control)))
+        self.assertEqual(comparisons, ["r_norm <= terminal_speed_range_", "r_norm > dither_min_range_"],
+                         f"range comparisons must read r_gate / r_gate_formed, not r_norm: {comparisons}")
+        for gated in ("r_gate < terminal_arrival_range_", "r_gate < terminal_tilt_range_", "r_gate < 15.0",
+                      "r_gate > 15.0", "r_gate < K_apn_max_range_"):
+            self.assertIn(gated, control, gated)
+        self.assertIn("const double r_gate = range_known ? r_norm : std::numeric_limits<double>::infinity();", control)
+        self.assertIn("(range_known ? r_norm : 0.0) * ydot_ema_", control)
+        self.assertIn("const double v_perp = range_known ? std::abs(r_norm * los_rate) : 0.0;", control)
+        self.assertIn("} else if (!range_known) {\n            has_rn_ema_ = false;", control)
+        declared_default = as_number(declared()["controller.terminal_speed_range"][1])
+        member = re.search(r"double terminal_speed_range_ = ([0-9.]+);", control)
+        self.assertEqual(as_number(member.group(1)), declared_default,
+                         "controller.terminal_speed_range: the controller's default is the node's declared one")
+
+    def test_the_debug_array_layout_is_shared_with_the_recorder(self):
+        node = strip_comments(NODE_CPP.read_text())
+        count = re.search(r"constexpr size_t kLesoDebugValues = (\d+);", node)
+        self.assertIsNotNone(count, "kLesoDebugValues")
+        recorder = strip_comments(self.RECORDER.read_text())
+        header = re.search(r'"leso": \["t_wall", "t_mono"\] \+ \[f"d\{i\}" for i in range\((\d+)\)\]', recorder)
+        self.assertIsNotNone(header, 'the recorder\'s leso.csv header')
+        self.assertEqual(int(header.group(1)), int(count.group(1)),
+                         "the recorder names the debug array by position: it must list every value")
+        # the documented layout names the last index
+        layout = NODE_CPP.read_text()
+        self.assertIn(f"-> kLesoDebugValues ({count.group(1)}) values", layout)
+        self.assertIn(f"  {int(count.group(1)) - 1} ", layout, "the layout comment must describe the last value")
+
 
 
 if __name__ == "__main__":

@@ -193,15 +193,52 @@ target before the target is inside the camera FOV, then hands over to vision.
 
 ### LESO guidance backend (optional, `guidance.backend: leso`)
 
-Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parallel
-(range-keyed gates, width, delay-compensated cache). Design record and verification:
-`doc/leso_dev_plan.md` (read "P6" and "P7" first), `doc/leso.md` for the original scheme.
+Alternative to the PN/IBVS controller above. **Width-free since 2026-12-21**: the backend
+reads neither `estimation.w_guess` nor the IMM-UKF state it scales nor a box size in pixels -
+its commands are the same for any width prior and for a target of any width (the IMM-UKF
+keeps running for its log lines and the imm_ukf backend). Design record and verification:
+`doc/leso_dev_plan.md` (read "P6", "P7" and "P8"), `doc/leso.md` for the original scheme.
 
 - `src/leso_guidance.h`: `MultiRateLESO3` (3rd-order LESO per LOS angle), `EtaFilter`
-  (optical expansion = 1/t_go, W-free), `LesoStack` (laws + guards).
-- Measurement: the IMM-UKF bearing of the bbox (equals the raw pixel x camera-pose LOS to
-  <0.2 mrad). ENU basis, `lam_az = atan2(y,x)`, `lam_el = +asin(z)` — the doc's NED basis
-  mirrors the elevation channel if copied verbatim.
+  (optical expansion = 1/t_go, W-free), `EtaSlopeEstimator` (the expansion the backend
+  flies), `LesoStack` (laws + guards + the scale-free range).
+- **The scale-free range** `R_sf = Vc_own / eta` (`LesoStack::updateRange`): the ownship
+  closing speed (IMU strapdown own velocity on the sight line) over the optical expansion
+  (the box-size slope fit) - own closing speed x time-to-go, no target knowledge. Formed
+  (`range_valid`) when the fit is fresh, the expansion positive and the closing speed at least
+  `leso.vc_own_floor` (6 m/s: below it the quotient is the ratio of two small numbers) - never
+  during the launch quarantine, where the box's growth lags the launch acceleration by 20-80 %
+  (measured): the expansion estimator is fed from the first box, nothing measured there enters
+  the range, and it forms at the quarantine's end. Smoothed as the median of `R + ownship
+  closing displacement` over `leso.range_window_s` (0.6 s) less that displacement (the raw
+  quotient's first fits are off 2-4x; the median rejects them without lagging the closing);
+  carried on at the ownship closing speed while the fit is stale.
+- **The observer's input scale** `b0 = 1 / R_sf`: `LesoStack::step(t, dt, a_world, v_des,
+  vc_own)` takes no width (`leso.b0_source` is gone).
+- **Measurement**: the measured sight line (pixel + matched camera pose), `leso.aim_drop_m`
+  below the box centre at the scale-free range. ENU basis, `lam_az = atan2(y,x)`,
+  `lam_el = +asin(z)` — the doc's NED basis mirrors the elevation channel if copied verbatim.
+  (`leso.use_estimator_los`, which fed the IMM-UKF's bearing instead, is gone: over 285
+  recorded flights the two differed by 0.5 mrad (median), and inside 10 m the filtered one
+  moved with the width prior - 15-80 mrad for one a quarter of the target's width.)
+- **The guidance's relative vector** (the control timer's `[guidance-state:begin] ...
+  [guidance-state:end]` block): direction = the observer's own state once it is active,
+  before that the measured sight line carried at its measured rates; magnitude = `R_sf`, or
+  `leso::kRangeUnknown` while none is formed. It is what the controller and the node's
+  capture / dropout decisions read; the estimator's state reaches the log lines and the
+  debug array only (`test_the_guidance_state_block_is_the_leso_backend_s_only_source` in `test/leso_params_consistency_test.py`).
+- **The node's fly-through capture on the leso backend** (`control_timer_callback`, since 2026-12-21
+  afternoon): `range_reopened` (range bottomed below 15 m, then 8 m beyond it) arms only once the
+  box has grown by `kTerminalBoxGrowth` (1.8) over the last second (`terminal_vision_range_grown`,
+  `src/guidance_limits.h`: a ratio of the target's own box, no width) and the scale-free range is in
+  hand, and on this backend the reopen must last `kReopenHoldS` (0.4 s, `reopen_persisted`). Why:
+  the scale-free range alone cannot be trusted with it - a tracker box that steps spikes the
+  expansion and drops the range below 15 m 30 m from the target (capture 1.2 s early, 9 m short),
+  and near a pass the range jumps up for a few tenths of a second when the expansion stumbles
+  (captures 0.33-0.40 s early, 3.7-8 m short). Measured on recorded passes: box ratio 1.98 and more
+  at 15 m, 1.54 at the false dip. The imm_ukf backend keeps the 80 px anchor. A plausibility gate on
+  the range itself (new quotient against the smoother's) was tried and reverted: it locks onto the
+  garbage first fits (`~/workspace/intercept_miss_20261221/analysis/gate/`).
 - Observer: IMU-rate pure predict + pole-matched ONE-SHOT correction **at the measurement
   epoch**, then re-propagation to now with the stored ownship-accel inputs (state history
   ring). The bbox lands ~87 ms after exposure (50 ms in the ROS harness); taking the
@@ -210,8 +247,25 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
 - Lateral law `a = N*Vc_own*lamdot` (ownship closing speed — no vision scale); vertical law
   = elevation PN (`leso.vertical_pn`). `a_az` is applied on the ESTIMATOR basis
   (`e_perp_xy`): lateral and heading must share one basis.
+- **The azimuth clamp** (`LesoStack::channelCmd`, since the afternoon of 2026-12-21): `leso.a_lat_max`
+  bounds the command as the channel gives it out - the kinematic factor cos(el) sits inside the
+  clamp, the attenuations (`att`) outside: the ceiling is a_lat_max x att at any elevation of the
+  sight line. Until then the factor came after the clamp (a_lat_max x cos(el) x att: 9 m/s^2 at
+  60 deg), where a hand-held launch against an orbit of 20 m at 8 m/s needs 11-14: 3 hits of 19
+  against 6 of 8 with the clamp moved, and `leso.a_lat_max` 40 (13 of 13 there) lost a latch flight
+  of three in the standard set (`doc/leso_dev_plan.md` "P9"). In the standard scenarios the azimuth
+  demand stays under 18 until the last 1.5 s, and they flew 18/18 with the change.
 - Injection into `AdvancedHybridController::compute_control` through `LesoInput` (last
   argument, default-constructed = legacy path untouched).
+- **Steep-shot climb floor** (`controller.vertical_floor_el_deg`, 55 in the profile, 0 = off, since
+  2026-12-21 evening): while the target is above and the sight line is at least this steep, the
+  elevation channel may not command a descent (a_el floored at 0, before the el_along_los rate
+  limit). Near a target orbiting almost overhead the sight line's elevation rate swings to +-1 rad/s
+  and the channel rails to -a_lat_max of "stop climbing" for half the mid-course while the craft is
+  10-30 m below - the climb decays 13 -> 9.6 m/s and the craft arrives 2-3 m low. The standard
+  scenarios' descent-while-below commands sit below 55 deg for 93 % of their ticks, so the floor
+  barely touches them (its A/B: user-scenario miss medians 2.62 -> 0.68 m / 1.92 -> 1.16 m;
+  handheld lost one flight of one batch; `doc/leso_dev_plan.md` "P10").
 - Gimbal MISSION window (`controller.gimbal_window_min_deg` = 90 - bridge
   `gimbal.pitch_mission_max`, 0 = off; AirSim profile 20): the pitch-only camera cannot
   point below nose + 20 deg, so the controller limits nose-up (axial braking) to
@@ -227,8 +281,44 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
   launch block's five quarantine keys (2026-12-18) are declared like the controller's, 0 = the law
   as before, and that the ground-launch gate reaches the observer only through
   `LesoStack::reset`'s second argument, taken from the landed state before that reset).
-  `[LESO-CFG]` in the node log is the effective configuration;
-  `/fpv/leso/debug` (100 Hz, `leso.debug_topic`) the diagnostics.
+  `[LESO-CFG]` in the node log is the effective configuration (since 2026-12-21:
+  `Rwin=` the range smoother's window, `launchV=` the quarantine speed ceiling, `termR=` the
+  terminal floor's range gate, `imgSlope=` the image cap's slope; no width is printed);
+  `/fpv/leso/debug` (100 Hz, `leso.debug_topic`, 90 values - the node logs an ERROR per tick
+  when the array is not `kLesoDebugValues` long: read the first flight of a build for
+  "LESO debug array has") the diagnostics.
+- **The controller on the leso backend** (`LesoInput::backend`, `range_valid`,
+  `test/controller_scale_free_test.cpp`): every range gate reads the
+  scale-free range - turn-radius cap, terminal tilt relax, arrival envelope, the quarantine
+  law's APN and decay - and no pixel threshold gates anything: the terminal speed floor's
+  gate is `controller.terminal_speed_range` (34 m) in place of 40 px; the image speed cap is
+  `controller.visual_speed_slope x R_sf` (the pixel gain is not derived); the dither and the
+  target-axial feed-forward (both of the IMM-UKF's scale) are off. While no range is in hand
+  - the observer's launch quarantine, or none measured since - the speed demand is capped at
+  `controller.quarantine_speed_ceiling` (18 m/s) and the caps wait; the quarantine's axial law
+  runs at the 0.88 speed floor (the level every recorded dash flies at).
+- **Accuracy, and what it costs** (flights and recordings of 2026-12-21; `doc/leso_dev_plan.md`
+  "P8"): `R_sf / R` is `(Vc_own / Vc_true) / (eta / eta_true)`. Median by true range on the
+  acceptance and fast geometries: 0.75-0.92 at 80-35 m, 1.05-1.09 at 25-8 m, and 1.5 at
+  35-25 m, where the expansion dips to 0.65-0.9 of the truth for half a second (the baseline's
+  expansion does the same; it only schedules gains there). The hover handover reads 0.76-0.91
+  throughout (`Vc_own / Vc_true` 0.74-0.83: the target closes), the user geometry 1.9 at
+  25-15 m (its closing speed sits near the 6 m/s measurement floor). p10-p90 about +-25 % around
+  those. The range-keyed gates therefore fire 4-6 m from where the width-based range put them.
+  Wider smoother windows do not remove the dip (`analysis/sf_window.py` in the evidence
+  directory). `R_sf` serves soft laws and gates with margin only - nothing divides by it or
+  uses it inside 5 m. Flown result: the six-scenario batch 18/18 hits, 18/18 returns, all six
+  passed (baseline 17/18), flown with the yaml's own 0.8 m prior. Interleaved against the baseline
+  (prior 1.3 m) both arms hit on every one of 24 pairs; the pre-strike miss median is 4 cm wider
+  on the acceptance geometry (7/7 pairs), within noise on fast, handheld and hover, 9 cm and
+  19 cm narrower on latch and user. With a wrong prior the baseline degrades (acceptance: 0.17 m
+  at the right prior, 0.41 m at 0.54x, 1.05 m and a miss at 0.35x, 0.32 m at 2.2x; user: 3
+  misses in 4 flights) while the width-free node, fed the same priors, hit every flight.
+- **Limits**: a mission triggered in the air while moving has an unknown initial velocity
+  (the strapdown own velocity starts at zero at the trigger): `R_sf` forms only once the
+  closing speed passes 6 m/s and is then off by the initial velocity's component along the
+  sight line (the lateral law has the same blind spot). The bench profile
+  (`config/bench_rig_params.yaml`) is the width-based flow and is unchanged.
 - `config/relative_imm_ukf_params.yaml` is the REAL machine's profile since 2026-12-07:
   `leso.*` and the keys marked `[LESO profile]` are the control parameters the AirSim mission
   flies. Since 2026-12-14 (user decision) the mission script does not tune the nodes: this file
@@ -242,17 +332,20 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
   stayed healthy while the vehicle could not track below its AIM line.) Not the same on the two
   sides, by design: `camera.*` and `imu_bias` (the vehicle's: real camera intrinsics, calibrated
   accelerometer bias) and what scales with the mission or the target - `controller.v_des`,
-  `estimation.w_guess` (the target's effective visual width), `leso.aim_drop_m` (where the hit
-  point sits below the box). A simulator must not inherit those: the AirSim mission writes the
-  simulator camera (`--img-w/--img-h/--hfov`), `[0, 0, 0]`, `--guidance-speed` and its own
-  values of those keys (the balloon's) into the profile it generates - and nothing else,
+  `estimation.w_guess` (the IMM-UKF's width prior: imm_ukf and radar flights - the leso
+  backend reads no width), `leso.aim_drop_m` (where the hit point sits below the box). A
+  simulator must not inherit those: the AirSim mission writes the simulator camera
+  (`--img-w/--img-h/--hfov`), `[0, 0, 0]`, `--guidance-speed` and its own values of those
+  keys (the balloon's; the width prior for imm_ukf flights alone) into the profile it
+  generates - and nothing else,
   `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`, and the
   ROS harness runs on a frozen copy of the former profile, `config/harness_params.yaml`
   (`run_scenario.sh`, `run_one.sh`, `sweep_fov.py`; the simulator's image model reads it through
   `--node-params`). What scales with the CAMERA is written camera-independent and derived by
   the node: `controller.visual_speed_slope` is the image cap per metre of range ((m/s)/m),
-  multiplied by the resolved focal length and `estimation.w_guess`
-  (`image_speed_gain_px` in `guidance_limits.h`; the node logs the gain it derived);
+  multiplied by the resolved focal length and `estimation.w_guess` on the imm_ukf backend
+  (`image_speed_gain_px` in `guidance_limits.h`; the node logs the gain it derived) and by
+  the scale-free range directly on the leso backend;
   `controller.visual_speed_gain` is the per-pixel form, used only while the slope is 0.
   Per-run overrides: `betaflight/src/test/sitl/airsim_intercept_mission.py --param k=v`.
 

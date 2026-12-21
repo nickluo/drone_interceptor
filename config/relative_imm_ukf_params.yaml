@@ -9,9 +9,9 @@ interceptor_node_relative_imm_ukf:
     # Guidance backend: "imm_ukf" = PN/APN over the relative IMM-UKF; "leso" = gyro-decoupled LOS filter +
     # per-channel LESO (leso_guidance.h). The leso.* block and the keys marked [LESO profile] are the control
     # tuning the real machine and the AirSim simulator share: the mission script flies this file as it is and
-    # writes only the simulator's own values (camera.*, imu_bias, estimation.w_guess, leso.aim_drop_m,
-    # controller.v_des, controller.standing_start). The ROS harness runs on the frozen copy
-    # config/harness_params.yaml.
+    # writes only the simulator's own values (camera.*, imu_bias, controller.v_des, leso.aim_drop_m,
+    # controller.standing_start; estimation.w_guess and freeze_width for the imm_ukf backend alone).
+    # The ROS harness runs on the frozen copy config/harness_params.yaml.
     guidance:
       backend: "leso"
     # LESO backend tuning.
@@ -24,7 +24,8 @@ interceptor_node_relative_imm_ukf:
       yaw_ff_gain: 0.0  # scale of the LOS-azimuth-rate feedforward of the heading command; 0 = off
       yaw_ff_tau: 0.05  # s, EMA of that feedforward
       yaw_ff_max: 0.5  # rad/s, cap on that feedforward
-      # m/s^2, per-channel clamp of the az and el commands (the elevation command can reach a_lat_max x cos(el))
+      # m/s^2, per-channel clamp of the commands as the channels give them: the azimuth command is the horizontal one
+      # (the sight line's elevation enters inside the clamp), the elevation command can reach a_lat_max x cos(el)
       a_lat_max: 18.0
       # az channel's zenith guard: false = cos(el), true = cos^2(el), which damps azimuth noise near the zenith
       az_zenith_cos2: false
@@ -46,13 +47,15 @@ interceptor_node_relative_imm_ukf:
       el_term_max: 3.0  # m/s^2, cap on the elevation channel's additive terminal term
       # s after the mission start: frames are accepted but the observer is held (launch pitch-over outliers)
       quarantine_s: 2.5
-      # true: the measurement is the IMM-UKF's filtered bearing (rejects detector jitter), not the raw pixel LOS
-      use_estimator_los: true
+      # s, window of the robust smoother that forms the scale-free range (ownship closing speed /
+      # optical expansion) from its raw quotient; 0 = the raw quotient
+      range_window_s: 0.6
       vertical_pn: true  # true: vertical law = elevation PN; false: the cascaded altitude track (controller.K_dz_*)
       # m, aim this far below the bbox centre (target-specific; the AirSim mission writes 0.20 for its balloon)
       aim_drop_m: 0.1
       apn_kr: 0.0  # scale-free APN bias; 0 = off
       sft_enable: false  # scale-free terminal axial braking; false = off
+      sft_range_on: 35.0  # m, scale-free range inside which that braking may engage; 0 = no range gate
 
     # Accelerometer bias in the body frame (m/s^2), subtracted before the strapdown preintegration. This is the
     # real machine's calibration (imu_bias_calibration.py, motors still; recalibrate after large temperature
@@ -172,8 +175,8 @@ interceptor_node_relative_imm_ukf:
       # collision course's climb rate (as launch.climb_margin), instead of physics.v_climb from the first tick; 0 =
       # off. Simulator-validated only
       standing_start_climb_margin: 2.5
-      # m/s, optional target-speed compensation of the axial law; estimates outside +-limit are rejected instead of
-      # clipped; 0 = off
+      # m/s, optional target-speed compensation of the axial law (imm_ukf backend); estimates outside +-limit are
+      # rejected instead of clipped; 0 = off
       target_axial_feedforward_limit: 3.0
       # Legacy PN law only (on the leso backend: the observer's launch quarantine alone)
       K_apn: 0.6  # augmented-PN target-acceleration feedforward gain
@@ -213,7 +216,19 @@ interceptor_node_relative_imm_ukf:
       # 1.0 = the physical turn limit, lower brakes sooner (clamped to [0.3, 1.0] in the node)
       turn_radius_cap_factor: 0.5
       terminal_speed_floor: 12.0  # m/s, floor after both proximity caps; bounded by v_des; 0 = off
-      terminal_speed_bbox_threshold: 40.0  # px, bbox size the floor requires
+      terminal_speed_bbox_threshold: 40.0  # px, bbox size the floor requires (imm_ukf backend)
+      # [LESO profile] m, scale-free range (ownship closing speed / optical expansion) inside which the floor may
+      # engage, in place of the pixel threshold, which moves with the target's width; 0 = the floor never engages
+      terminal_speed_range: 34.0
+      # [LESO profile] m/s, closing-speed ceiling while no scale-free range is in hand (the observer's launch
+      # quarantine: the box's growth lags the launch acceleration); the turn-radius, image and terminal caps wait
+      # for it; never above v_des; 0 = none
+      quarantine_speed_ceiling: 18.0
+      # [LESO profile] deg, sight-line elevation from which the elevation channel may not command a descent while the
+      # target is above (the sight line's rate swings negative near a target orbiting overhead and the channel rails to
+      # -a_lat_max of "stop climbing" while the craft is still 10-30 m below; the climb decays and the craft arrives low);
+      # 0 = no floor
+      vertical_floor_el_deg: 55.0
       terminal_speed_los_rate_threshold: 0.6  # [LESO profile] rad/s, LOS rate below which the floor engages
       terminal_brake_range: 5.0  # m, inner radius of the close-range lateral-decay ramp
       terminal_tilt_range: 30.0  # m, below this range the roll clamp and the speed cap use max_tilt_terminal_deg
@@ -234,15 +249,19 @@ interceptor_node_relative_imm_ukf:
       terminal_arrival_range: 35.0  # m, engagement radius of the arrival laws
       arrival_axial_margin: 0.0  # x, gain of the axial cap; 0 = cap off
       arrival_axial_floor: 4.0  # m/s, the axial cap never slows the closure below this
-      # [LESO profile] Image-size speed cap, camera- and target-independent: the node turns the slope into the
-      # per-pixel gain, slope * focal length * estimation.w_guess, and the cap is
-      # max(visual_speed_floor, gain / bbox_size). 0 = off (controller.visual_speed_gain is then used as written).
+      # [LESO profile] Image-size speed cap, camera- and target-independent: the cap is
+      # max(visual_speed_floor, slope * range), closing speed allowed per metre of range. imm_ukf backend: the node
+      # turns the slope into the per-pixel gain, slope * focal length * estimation.w_guess, the cap gain / bbox_size;
+      # 0 = off (controller.visual_speed_gain is then used as written). leso backend: slope x the scale-free range;
+      # the pixel form is not read.
       visual_speed_slope: 1.4554137179594566  # (m/s)/m, closing speed the cap allows per metre of range
-      visual_speed_gain: 0.0  # px*m/s, the per-pixel form of the same cap, used only while visual_speed_slope is 0
+      visual_speed_gain: 0.0  # px*m/s, the per-pixel form of the same cap (imm_ukf backend, slope 0 only)
       # m/s, floor of the image cap; it also bounds the vertical closure by axial speed * |dz| / horizontal range
       visual_speed_floor: 11.0
       capture_range: 0.5  # m, estimated range within which the intercept counts as complete
-      dither_amp: 0.1  # m/s^2, lateral observability dither amplitude
+      # m/s^2, lateral observability dither amplitude (imm_ukf backend: it gives the monocular scale a parallax
+      # baseline; off on the leso backend)
+      dither_amp: 0.1
       dither_freq: 0.3  # Hz, lateral dither frequency
       dither_min_range: 15.0  # m, no dither inside this range
       dither_max_bbox: 80.0  # px, no dither once the bbox is at least this large; 0 = off
@@ -254,11 +273,11 @@ interceptor_node_relative_imm_ukf:
       vel_smooth_tc: 0.25  # s, EMA on the relative-velocity estimate; 0 = off
       # true: the attitude is propagated by the gyro over the mission, seeded from the FC attitude before the launch
       gyro_attitude_during_mission: true
-      # [LESO profile] Monocular range scale: with freeze_width the target width is held at w_guess and the range
-      # estimate is focal * w_guess / bbox_size.
+      # Monocular range scale of the IMM-UKF (imm_ukf backend and the radar width handover): with freeze_width
+      # the target width is held at w_guess and the range estimate is focal * w_guess / bbox_size. The leso
+      # backend reads neither: its range is the ownship closing speed over the optical expansion.
       freeze_width: true
-      # m, target width prior, target- and camera-specific: with freeze_width it sets the range scale, and the
-      # observer's input scale divides by it (the AirSim mission writes its balloon's)
+      # m, target width prior, target- and camera-specific: with freeze_width it sets the estimator's range scale
       w_guess: 0.8
 
     # Radar relay (mid-course guidance): an external radar reports the target and the interceptor as world-ENU

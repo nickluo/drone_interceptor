@@ -286,7 +286,7 @@ static void test_stack_end_to_end() {
     for (int k = 0; k < 4000 && R > 2.0; ++k) {
         const double tgt_az = 0.15 * std::sin(0.6 * (t - 1.0));   // ~5 m/s lateral at 40 m
         st.visionUpdate(tgt_az, 0.0, fx * W / R, fx, t, t);
-        const leso::LesoOutput out = st.step(t, 0.01, Eigen::Vector3d::Zero(), W, 20.0, 15.0 * (R0 - R) / std::max(R0 - R, 1.0) + 15.0);
+        const leso::LesoOutput out = st.step(t, 0.01, Eigen::Vector3d::Zero(), 20.0, 15.0 * (R0 - R) / std::max(R0 - R, 1.0) + 15.0);
         if (k > 300 && out.valid) {
             // PN polarity: a_az opposes the CURRENT lam_dot sign (lead to null it)
             CHECK(out.a_az * out.lam_az_dot <= 1e-6 ||
@@ -318,8 +318,8 @@ static void test_zenith_guard_factor() {
             const double vc = 10.0;
             square.visionUpdate(tgt_az, el, size, fx, t, t);
             single.visionUpdate(tgt_az, el, size, fx, t, t);
-            const leso::LesoOutput a = square.step(t, 0.01, Eigen::Vector3d::Zero(), W, 20.0, vc);
-            const leso::LesoOutput b = single.step(t, 0.01, Eigen::Vector3d::Zero(), W, 20.0, vc);
+            const leso::LesoOutput a = square.step(t, 0.01, Eigen::Vector3d::Zero(), 20.0, vc);
+            const leso::LesoOutput b = single.step(t, 0.01, Eigen::Vector3d::Zero(), 20.0, vc);
             if (k > 150 && a.valid && b.valid && std::abs(a.a_az) > 0.05) {
                 CHECK(std::abs(b.a_az - want * a.a_az) < 1e-9 * std::max(1.0, std::abs(a.a_az)),
                       "az command with the single cos(el) factor is the cos^2 one / cos(el)");

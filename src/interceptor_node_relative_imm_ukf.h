@@ -188,10 +188,15 @@ private:
     // Angle-space LOS filter + per-channel 3rd-order multi-rate LESO
     // (leso_guidance.h; Python mirror of record: prototype/leso_core.py).
     // Replaces ONLY the lateral law (+ bounded terminal vertical term + yaw
-    // feedforward) through AdvancedHybridController's LesoInput; the IMM-UKF
-    // keeps running for every range-keyed gate (capture/coast/reopen/tilt
-    // relax) and the axial chain inputs. The LESO stack itself reads no
-    // estimator state (its width prior is the fixed estimation.w_guess).
+    // feedforward) through AdvancedHybridController's LesoInput. Since
+    // 2026-12-21 the backend is width-free: the stack reads no estimator state
+    // and no width (its observer input is scaled by 1 / the scale-free range,
+    // ownship closing speed / optical expansion), and the guidance's relative
+    // vector is built from the measured sight line and that range (the
+    // guidance-state block of the control timer, between its two
+    // [guidance-state:...] marks). The IMM-UKF keeps running for its log
+    // lines and the imm_ukf backend, whose range-keyed gates
+    // (capture/coast/reopen/tilt relax) and axial chain inputs read it.
     // leso_mtx_ is taken INSIDE estimator_mtx_ (bbox path) and standalone in
     // the control timer — never the reverse.
     bool leso_backend_ = false;
@@ -203,7 +208,6 @@ private:
     double leso_yaw_ff_tau_ = 0.2;     // s, EMA on the yaw feedforward
     double leso_yaw_ff_max_ = 0.5;     // rad/s, cap on the yaw feedforward
     double leso_yaw_ff_ema_ = 0.0;
-    bool leso_use_est_los_ = false;    // LESO lambda from IMM-UKF r_est vs raw pixel angles
     double leso_prev_az_ = 0.0;        // previous tick LOS basis for the tau-law
     double leso_prev_el_ = 0.0;        // ownship-closing projection
     // Full-rate diagnostics of the LESO backend (std_msgs/Float64MultiArray on
@@ -220,6 +224,7 @@ private:
     double leso_raw_t_ = -1.0;        // its header stamp
     double leso_raw_lat_ = 0.0;       // arrival wall time - stamp (transport latency)
     bool leso_raw_valid_ = false;
+    bool leso_aim_drop_warned_ = false;  // said once that leso.aim_drop_m waits for a scale-free range
     bool leso_reinit_pending_ = false; // a box the tracker marked as re-initialised was seen; it reaches the
                                        // expansion estimator with the next frame fed to the LESO stack
     double leso_el_term_max_ = 3.0;    // m/s^2 terminal vertical el-term cap
@@ -325,6 +330,7 @@ private:
         double los_az_world = 0.0;
         double los_el = 0.0;
         double los_rate = 0.0;
+        double los_el_rate = 0.0;     // the elevation's bearing-rate EMA at the last frame
         double source_time = 0.0;
         double update_time = 0.0;
         double bbox_size = 0.0;
@@ -376,6 +382,10 @@ private:
     double prev_los_t_ = -1.0;
     bool has_prev_los_ = false;
     double los_rate_ema_ = 0.0;
+    // the elevation's bearing-rate EMA (same alpha as los_rate_ema_): carries the measured sight
+    // line of the leso backend through a frame without a box and over the box latency
+    double los_el_rate_ema_ = 0.0;
+    double prev_los_el_ = 0.0;
 
     // Terminal coast-on-dropout state: last good (detected) command + when/where it was captured.
     double last_bbox_time_ = 0.0;
@@ -434,6 +444,20 @@ private:
     // range_reopened so the fly-through detector isn't poisoned by the radar/estimator cache during
     // a radar re-engage. Reset on mission launch and on each re-intercept.
     double min_vision_range_ = 1e9;
+    // The last second of box sizes with their stamps, newest last: the width-free witness of a real
+    // terminal approach for the fly-through detector (terminal_vision_range_grown). A scale-free
+    // range alone cannot be trusted with it: a tracker box that steps makes the expansion spike and
+    // the range dip below 15 m 30 m from the target (2026-12-21).
+    static constexpr int kBboxHistory = 128;
+    std::vector<double> bbox_history_t_ = std::vector<double>(kBboxHistory, 0.0);
+    std::vector<double> bbox_history_size_ = std::vector<double>(kBboxHistory, 0.0);
+    int bbox_history_n_ = 0, bbox_history_head_ = 0;
+    double bbox_history_stamp_ = -1.0;       // the stamp of the frame last remembered
+    // The box size (px) remembered a second before t_now: the newest sample stamped at or before
+    // t_now - 1 s and not older than t_now - 1.25 s; NaN when the memory holds none (the first
+    // second of a mission, a dropout a second ago).
+    double bbox_one_second_ago(double t_now) const;
+    double reopen_since_ = -1.0;             // t of the current run of reopened range ticks (leso backend)
     // Re-intercept (radar.reintercept_enable): on a terminal vision-loss miss, re-engage the radar
     // relay for another pass instead of holding forever. had_terminal_attempt_ gates it to a vision
     // loss that followed a real terminal phase; reintercept_count_ bounds the attempts.

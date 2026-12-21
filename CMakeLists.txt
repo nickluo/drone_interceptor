@@ -109,6 +109,11 @@ if(BUILD_TESTING)
     target_link_libraries(controller_leso_along_los_test m)
     add_test(NAME controller_leso_along_los_test COMMAND controller_leso_along_los_test)
 
+    # The leso backend's scale-free relative vector and speed laws (LesoInput::range_valid).
+    add_executable(controller_scale_free_test test/controller_scale_free_test.cpp)
+    target_link_libraries(controller_scale_free_test m)
+    add_test(NAME controller_scale_free_test COMMAND controller_scale_free_test)
+
     # A standing start's climb bound (AdvancedHybridController::set_standing_start_climb_margin).
     add_executable(controller_standing_start_climb_test test/controller_standing_start_climb_test.cpp)
     target_link_libraries(controller_standing_start_climb_test m)

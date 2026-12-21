@@ -16,23 +16,33 @@
 //     feeds beta2*age ~ +48/s positive feedback into the x2 row — rails x2).
 //   - ENU z-up basis {e_R, e_az, e_el}, right-handed (e_az x e_el = e_R);
 //     leso.md's NED basis pasted verbatim mirrors the elevation channel.
-//   - No estimator state enters the stack. b0 = s / L_nom (s = bbox size /
-//     focal length, L_nom a FIXED width prior) scales only the observer's known
-//     ownship-acceleration input (b0 ~ 1/R) and the default-OFF d-hat
-//     feed-forward gate; every command term is scale-free (PN on the measured
-//     ownship closing speed, APN bias on r_hat = Vc_own/eta). Until 2026-11-30
-//     the node could feed the IMM-UKF's width state x(9) as L_nom
-//     (leso.use_estimator_width); that switch is gone.
+//   - No estimator state and no target width enters the stack (since
+//     2026-12-21; until then b0 = box size / focal / a FIXED width prior,
+//     estimation.w_guess). The only notion of range is the SCALE-FREE range
+//     R_sf = Vc_own / eta, the ownship closing speed over the optical
+//     expansion = own closing speed x time-to-go. It scales the observer's
+//     known ownship-acceleration input (b0 = 1 / R_sf) and is handed to the
+//     node for the range-keyed gates (LesoOutput::range_sf). Its error is the
+//     target's own radial motion (Vc_own / Vc_true) times the expansion's:
+//     +8-40 % inside 45 m in the simulator's orbits (the balloon recedes along
+//     the sight line), -20-35 % in the hover handover, p10-p90 +-25 % around
+//     those (tools/airsim_diag recordings, 2026-12-18). Every command term
+//     is scale-free (PN on the measured ownship closing speed, APN bias on
+//     r_hat = Vc_own/eta).
 //   - The optical expansion eta comes from a causal local slope of the box
 //     size (EtaSlopeEstimator, 2026-11-30), not from the size Kalman filter,
-//     which assumed 15% size noise and was clamped at 0.25. The observer's
-//     input scale b0 = 1/R still takes its scale from the box size and the
-//     width prior; the measured expansion only carries it over the box
-//     latency (b0_source). eta alone cannot replace the prior: eta gives
-//     t_go = R / Vc_true, and the true closing speed differs from the
-//     ownship one by the target's radial motion (8-33% in the acceptance
-//     orbit). leso.b0_source = "eta" selects that scale-free estimate
-//     anyway (-16..-35% low there) for targets whose width is unknown.
+//     which assumed 15% size noise and was clamped at 0.25. The quotient
+//     Vc_own / eta is noisy (the fit's end-point slope) and its first fits
+//     are off by 2-4x, so the stack forms R_sf from it with a ramp-free
+//     robust smoother (updateRange): the median of R + ownship closing
+//     displacement over a short window, less that displacement. The
+//     expansion estimator is fed from the first accepted box, the launch
+//     quarantine included: during the quarantine the box's growth lags the
+//     launch acceleration by a family-dependent 20-80 % (measured), so the
+//     range it gives is not formed at all (nothing measured inside the
+//     quarantine enters it, whatever the caller steps) until the quarantine
+//     is over - by then the fit has 2 s of history, and the smoother's
+//     ring starts clean.
 //   - eta filter predicts eta += eta^2*dt (exact for constant-V closing; a CV
 //     predict under-estimates eta 30-50% mid-course and starves the N*eta
 //     lead — the single biggest endgame fix in the prototype sweeps).
@@ -1225,8 +1235,8 @@ struct LesoParams {
     double sft_eta_on  = 0.55;     // 1/s eta_ema terminal entry (0.8 never fired
                                    // in AirSim: the eta EMA peaked ~0.6 under
                                    // Kalman oscillation — slow_r1 passed at 23 m/s)
-    double sft_bpx_on  = 40.0;     // px RANGE gate (median bbox, monotone in R;
-                                   // ~35 m for the 1.87 m detector-equivalent width)
+    double sft_range_on = 35.0;    // m, scale-free range inside which SFT may engage (0 = no
+                                   // range gate; until 2026-12-21 a 40 px box gate, about this range)
     double sft_a_brk   = 4.0;      // m/s^2 design deceleration (slow terminal:
                                    // hits passed at ~13 m/s, misses at 21-24)
     double sft_k_ax    = 1.5;      // axial speed-loop gain
@@ -1248,23 +1258,30 @@ struct LesoParams {
     double eta_r_floor = 0.01;      // absolute r floor
     // ---- optical expansion eta and the observer's input scale b0 (~1/R) ----
     enum class EtaEstimator { Kalman, Slope };
-    enum class B0Source { SizeMedian, SizeEta, Eta };
     EtaEstimator eta_estimator = EtaEstimator::Slope;      // EtaSlopeEstimator; Kalman = the EtaFilter
-    // SizeMedian: median-of-5 box width over the width prior (as before 2026-11-30);
-    // SizeEta:   the same scale, the newest width carried over the box latency with the
-    //            measured expansion (no lag; 1/R within 3% from 80 to 15 m on the
-    //            recordings, against -12..-49% inside 25 m for the median);
-    // Eta:       eta / ownship closing speed, no width prior (-16..-35% low in the
-    //            acceptance orbit: the target's own radial motion).
-    B0Source b0_source = B0Source::SizeEta;
     double eta_window_min = 0.3;    // s, shortest fit window
     double eta_window_max = 1.5;    // s, longest fit window
     double eta_window_gain = 0.4;   // s, window = clamp(gain / eta, min, max)
     double eta_reject_sigma = 3.0;  // robust sigmas; 0 = no outlier rejection
     double eta_size_tau = 0.10;    // s, time constant of the tracker's box-size filter, undone
                                     // by the slope estimator (LesoParams::EtaEstimator::Slope)
-    double eta_carry_max = 0.5;     // s, longest carry of the fit to now
+    double eta_carry_max = 0.5;     // s, longest carry of the fit to now; beyond it the scale-free range
+                                    // is dead-reckoned on the ownship closing speed
+    // ---- the scale-free range R_sf = Vc_own / eta ----
+    // Formed when the fit is fresh, eta > 0 and the ownship closing speed is at least
+    // vc_own_floor (below it the quotient is the ratio of two small, uncertain numbers: the
+    // target's radial motion is comparable to the closing speed), never during the launch
+    // quarantine (the box's growth lags the launch acceleration there: nothing measured in
+    // it enters the range). range_window_s is the robust smoother's window (updateRange);
+    // 0 = the raw quotient. The smoother keeps 128 samples (1.28 s at the node's 100 Hz): a
+    // longer window is that ring, nothing more.
+    double range_window_s = 0.6;
 };
+
+// What the node hands the controller in place of a range while none is formed on the leso
+// backend: far beyond every range-keyed gate, finite so that the ratios of the relative
+// vector (dz / r_xy) stay defined.
+inline constexpr double kRangeUnknown = 1.0e4;
 
 inline EtaSlopeConfig etaSlopeCfg(const LesoParams& p)
 {
@@ -1295,9 +1312,14 @@ struct LesoOutput {
     int eta_gate_reanchors = 0;     // box level steps the gate removed since the reset
     int eta_gate_releases = 0;      // runs of gated frames the gate gave up on since the reset
     int eta_tracker_reinits = 0;    // boxes the tracker marked as re-initialised whose settling time was skipped
-    double b0_eta = 0.0;            // eta / max(ownship closing speed, vc_own_floor): the scale-free
-                                    // 1/R; before the first fit of the slope estimator, b0_carried
-    double b0_median = 0.0;        // median-of-5 width over the width prior
+    // ---- the scale-free range (ownship closing speed / optical expansion; no target width) ----
+    double range_sf = 0.0;          // m, smoothed (LesoParams::range_window_s), carried on at the ownship
+                                    // closing speed while the fit is stale; 0 = none yet
+    double range_raw = 0.0;         // m, the last quotient ownship closing speed / expansion (diagnostic)
+    bool   range_valid = false;     // a scale-free range is in hand (range_sf is meaningful): formed
+                                    // outside the launch quarantine, and carried on since
+    bool   range_measured = false;  // this tick's range_sf rests on a fresh fit (not carried on)
+    double t_go = 0.0;              // s, 1 / eta; 0 when eta <= 0
     double eta_window = 0.0;        // s, window of the last fit; 0 = no fit yet
     double eta_fit_sigma = 0.0;     // rms residual of the last fit, ln size
     double eta_fit_age = 0.0;       // s, now - stamp of the newest frame of the last fit (a frozen
@@ -1333,7 +1355,6 @@ public:
         eta_ = EtaFilter(etaCfg(p));
         slope_ = EtaSlopeEstimator(etaSlopeCfg(p));
         reinit_pending_ = false;
-        fx_latest_ = 0.0;
     }
     // The mission epoch. ground_launch: this mission began with a ground launch (the node says so
     // when it arms the launch boost) - the azimuth channel's two ground-launch floors
@@ -1344,7 +1365,6 @@ public:
         eta_.reset();
         slope_.reset();
         reinit_pending_ = false;
-        fx_latest_ = 0.0;
         x2_az_f_ = 0.0;
         x2_el_f_ = 0.0;
         size_idx_ = 0;
@@ -1353,12 +1373,26 @@ public:
         for (int i = 0; i < 5; ++i) { az_hist_[i] = 0.0; el_hist_[i] = 0.0; }
         t_reset_ = t_reset;
         eta_ema_ = 0.0;
-        sft_bpx_ok_ = false;
+        sft_range_ok_ = false;
+        range_n_ = 0;
+        range_head_ = 0;
+        range_closed_ = 0.0;
+        range_sf_ = 0.0;
+        range_raw_ = 0.0;
+        range_valid_ = false;
+        range_measured_ = false;
+        has_range_t_ = false;
+        has_held_ = false;
+        held_az_ = 0.0;
+        held_el_ = 0.0;
         ground_launch_ = ground_launch;
     }
 
     bool initialized() const { return az_.initialized() && el_.initialized(); }
     bool groundLaunch() const { return ground_launch_; }
+    // The scale-free range of the last step (m): meaningful once rangeValid() (see LesoOutput).
+    double rangeSf() const { return range_sf_; }
+    bool rangeValid() const { return range_valid_; }
 
     // Decoupled LOS measurement (world frame, from the timestamp-matched camera
     // pose + pixel ray) + bbox size. Returns false when the frame was rejected.
@@ -1368,10 +1402,19 @@ public:
                       double fx, double t_cam, double t_state_now, double size_y_px = -1.0,
                       bool tracker_reinit = false) {
         reinit_pending_ = reinit_pending_ || tracker_reinit;
-        sft_bpx_ok_ = sft_bpx_ok_ || (p_.sft_bpx_on > 0.0 && size_px >= p_.sft_bpx_on);
-        // launch-phase quarantine: accept the frame (keeps the tracker/dropout
-        // bookkeeping) but leave the observer untouched
+        // Launch-phase quarantine: the two angle channels are held (the pitch-over delivers
+        // +-0.5 rad outliers that would poison x2/d), the frame is not wasted: the expansion
+        // estimator is fed from the first accepted box, so that its fit has a history when the
+        // quarantine ends, and the measured line of sight is kept for the ownship-closing
+        // projection. Nothing is measured into the range meanwhile (range_valid stays false
+        // until the quarantine is over).
         if (p_.quarantine_s > 0.0 && t_cam - t_reset_ < p_.quarantine_s) {
+            held_az_ = lam_az_meas;
+            held_el_ = lam_el_meas;
+            has_held_ = true;
+            if (slope_.update(size_px, size_y_px < 0.0 ? size_px : size_y_px, t_cam, reinit_pending_)) {
+                reinit_pending_ = false;
+            }
             return true;
         }
         // angle HAMPEL prefilter (passthrough + impulse replacement): AirSim's
@@ -1412,39 +1455,44 @@ public:
         if (slope_.update(size_px, size_y_px < 0.0 ? size_px : size_y_px, t_cam, reinit_pending_)) {
             reinit_pending_ = false;
         }
-        fx_latest_ = fx;
         return true;
     }
 
     // One control-rate tick: predict both channels with the measured ownship
     // world accel projected on the current LOS basis, then form the guarded
-    // normal-channel commands. L_nom = fixed width prior, m: with the bbox size it
-    // scales the observer's known input only (b0 = s / L_nom ~ 1/R). No estimator state.
+    // normal-channel commands. No width and no estimator state enters: the
+    // observer's known input is scaled by b0 = 1 / R_sf, the scale-free range.
+    // Also runs before the observer's first measurement (the launch quarantine): then the
+    // expansion is carried, nothing is measured into the range, and the output is not valid.
     LesoOutput step(double t_now, double dt, const Eigen::Vector3d& a_world,
-                    double L_nom, double v_des_cruise, double vc_own) {
+                    double v_des_cruise, double vc_own) {
         LesoOutput out;
-        if (!initialized()) return out;
-        const double az = az_.lam(), el = el_.lam();
-        const Eigen::Vector3d e_az = losEAz(az);
-        const Eigen::Vector3d e_el = losEEl(az, el);
+        const bool init = initialized();
+        const double az = init ? az_.lam() : (has_held_ ? held_az_ : 0.0);
+        const double el = init ? el_.lam() : (has_held_ ? held_el_ : 0.0);
         const Eigen::Vector3d e_R = losRAz(az, el);
-        const double prior = std::max(L_nom, 0.05);
-        // the observer's input scale b0 ~ 1/R, by source (LesoParams::b0_source)
-        const double s = eta_.initialized() ? eta_.s() : 0.01;
-        const double b0_median = clamp(s / prior, 0.02, 2.0);
         const bool slope_eta = (p_.eta_estimator == LesoParams::EtaEstimator::Slope);
         // d eta / dt = eta^2 + u eta with u = (ownship acceleration along the sight line) /
         // ownship closing speed: carries the fit over the box latency
         const double u = (std::isfinite(vc_own) && std::abs(vc_own) > 1.0) ? a_world.dot(e_R) / vc_own : 0.0;
         const double eta = slope_eta ? slope_.eta(t_now, std::isfinite(u) ? u : 0.0) : eta_.eta();
-        const double b0_carried = (slope_.hasFrames() && fx_latest_ > 0.0)
-            ? clamp(slope_.widthAt(t_now, std::isfinite(u) ? u : 0.0) / fx_latest_ / prior, 0.005, 2.0) : b0_median;
-        // a speed that is not finite gives the floor (std::max would pass the NaN through)
-        const double vc_eta = std::isfinite(vc_own) ? std::max(vc_own, p_.vc_own_floor) : p_.vc_own_floor;
-        const double b0_eta = slope_.initialized()
-            ? clamp(eta / vc_eta, 0.005, 2.0) : b0_carried;
-        const double b0 = (p_.b0_source == LesoParams::B0Source::Eta) ? b0_eta
-            : (p_.b0_source == LesoParams::B0Source::SizeEta) ? b0_carried : b0_median;
+        const bool quarantined = p_.quarantine_s > 0.0 && t_now - t_reset_ < p_.quarantine_s;
+        updateRange(t_now, dt, eta, vc_own, slope_eta, quarantined);
+        out.range_sf = range_sf_;
+        out.range_raw = range_raw_;
+        out.range_valid = range_valid_;
+        out.range_measured = range_measured_;
+        out.t_go = (std::isfinite(eta) && eta > 0.0) ? 1.0 / eta : 0.0;
+        if (!init) {
+            out.lam_az = az;                   // the measured sight line: the node projects the
+            out.lam_el = el;                   // ownship closing speed on it meanwhile
+            return out;
+        }
+        const Eigen::Vector3d e_az = losEAz(az);
+        const Eigen::Vector3d e_el = losEEl(az, el);
+        // the observer's known-input scale b0 ~ 1/R: the scale-free range (0 until it is formed:
+        // the ownship lateral acceleration enters x3 for those few frames; x3 feeds no command)
+        const double b0 = range_valid_ ? clamp(1.0 / std::max(range_sf_, 1e-3), 0.005, 2.0) : 0.0;
         az_.step(dt, t_now, b0, a_world.dot(e_az));
         el_.step(dt, t_now, b0, a_world.dot(e_el));
 
@@ -1458,8 +1506,6 @@ public:
         out.eta_gate_releases = slope_.releases();
         out.eta_tracker_reinits = slope_.reinits();
         out.eta_legacy = eta_.eta();
-        out.b0_eta = b0_eta;
-        out.b0_median = b0_median;
         out.eta_window = slope_.window();
         out.eta_fit_sigma = slope_.fitSigma();
         out.eta_fit_n = slope_.fitFrames();
@@ -1504,11 +1550,11 @@ public:
         x2_az_f_ += a_ctrl * (az_.lamDot() - x2_az_f_);
         x2_el_f_ += a_ctrl * (el_.lamDot() - x2_el_f_);
 
-        out.a_az = channelCmd(x2_az_f_, az_.dHat(), eta, b0, vc_own,
+        const double kinematic = p_.az_zenith_cos2 ? clamp(std::cos(el) * std::cos(el), 0.0, 1.0)  // zenith guard
+                                                   : clamp(std::cos(el), 0.0, 1.0);                // ... kinematic factor
+        out.a_az = channelCmd(x2_az_f_, az_.dHat(), eta, b0, vc_own, kinematic,
                               &out.a_pn_az, &out.a_bias_az) * out.att;
-        out.a_az *= p_.az_zenith_cos2 ? clamp(std::cos(el) * std::cos(el), 0.0, 1.0)  // zenith guard
-                                      : clamp(std::cos(el), 0.0, 1.0);                // ... kinematic factor
-        out.a_el = channelCmd(x2_el_f_, el_.dHat(), eta, b0, vc_own) * att_el;
+        out.a_el = channelCmd(x2_el_f_, el_.dHat(), eta, b0, vc_own, 1.0) * att_el;
         // ownship closing + filtered elevation for the controller's vertical law
         // (this assignment was lost in a later patch and the controller's
         // `leso.vc_own > 1.0` gates were dead until 2026-11-25 — found from a
@@ -1529,7 +1575,11 @@ public:
         // tau law at mid-course: 60 m braking = 17-45 m stall, measured).
         // bpx 55 px ~= 35 m for the 1.87 m detector width: braking 23->9 m/s^2
         // over ~28 m reaches the floor near 7 m.
-        if (p_.sft_enable && eta_ema_ >= p_.sft_eta_on && sft_bpx_ok_) {
+        // (Since 2026-12-21 the second gate is the scale-free range inside sft_range_on: a
+        // pixel gate moves with the target's width.)
+        sft_range_ok_ = sft_range_ok_ ||
+            (p_.sft_range_on > 0.0 && range_valid_ && range_sf_ <= p_.sft_range_on);
+        if (p_.sft_enable && eta_ema_ >= p_.sft_eta_on && sft_range_ok_) {
             out.sft_active = true;
             // floor the commanded speed at the terminal floor so a residual
             // eta overestimate cannot brake below a kinetic pass
@@ -1544,6 +1594,73 @@ public:
     }
 
 private:
+    // The scale-free range, each control tick (see the note at the top of the file).
+    //
+    //   X(t)        = integral of the ownship closing speed since the reset (displacement)
+    //   measured    = the fit is fresh (age <= eta_carry_max), eta > 0, vc_own >= vc_own_floor,
+    //                 and not inside the launch quarantine
+    //   if measured: push R + X into a ring holding the last range_window_s seconds
+    //   R_sf        = median(ring) - X(t)          (the newest sample alone under 5 in the window)
+    //
+    // For a target without radial motion R + X is constant, so the median rejects the
+    // outliers of the quotient (first fits off by 2-4x) without lagging the closing; the
+    // target's radial motion makes it drift and the median lags that drift by half a window
+    // (about 0.2 m at a 20 % bias and 12 m/s). While the fit is stale no sample is added and
+    // -X(t) carries the range on at the ownship closing speed: the dead-reckoning needs no
+    // branch of its own.
+    static constexpr int kRangeRing = 128;        // samples: 1.28 s at 100 Hz
+    static constexpr int kRangeMinMedian = 5;     // fewer in the window: the newest sample alone
+
+    void updateRange(double t_now, double dt, double eta, double vc_own, bool slope_eta,
+                     bool quarantined)
+    {
+        const double vc = (std::isfinite(vc_own) && vc_own > 0.0) ? vc_own : 0.0;
+        // the displacement advances by the time that actually passed since the last tick (not by
+        // the observer's dt, which the caller may hold short): it has to match the range's own rate
+        double elapsed = std::isfinite(dt) ? dt : 0.0;
+        if (has_range_t_ && t_now > t_range_prev_ && (t_now - t_range_prev_) < 1.0)
+            elapsed = t_now - t_range_prev_;
+        if (elapsed > 0.0)
+            range_closed_ += vc * elapsed;
+        has_range_t_ = true;
+        t_range_prev_ = t_now;
+        // a fresh expansion: the slope estimator's fit within eta_carry_max of now, or (the
+        // former Kalman filter, LesoParams::EtaEstimator::Kalman) that filter's state
+        const bool fresh = slope_eta ? (slope_.initialized() && (t_now - slope_.lastFitStamp()) <= p_.eta_carry_max)
+                                     : eta_.initialized();
+        range_measured_ = !quarantined && fresh && std::isfinite(eta) && eta > 0.0 && vc >= p_.vc_own_floor;
+        if (range_measured_) {
+            range_raw_ = vc / eta;
+            range_ring_[range_head_] = RangeSample{t_now, range_raw_ + range_closed_};
+            range_head_ = (range_head_ + 1) % kRangeRing;
+            range_n_ = std::min(range_n_ + 1, kRangeRing);
+            range_valid_ = true;
+        }
+        if (!range_valid_) {
+            range_sf_ = 0.0;
+            return;
+        }
+        const int newest = (range_head_ + kRangeRing - 1) % kRangeRing;
+        double d_hat = range_ring_[newest].de_ramped;
+        if (p_.range_window_s > 0.0) {
+            double values[kRangeRing];
+            int n = 0;
+            for (int i = 0; i < range_n_; ++i) {
+                const RangeSample& s = range_ring_[(range_head_ + kRangeRing - 1 - i) % kRangeRing];   // newest first
+                if (!(t_now - s.t <= p_.range_window_s))
+                    break;
+                values[n++] = s.de_ramped;
+            }
+            if (n >= kRangeMinMedian) {
+                std::nth_element(values, values + n / 2, values + n);
+                d_hat = values[n / 2];
+                if (n % 2 == 0)
+                    d_hat = 0.5 * (d_hat + *std::max_element(values, values + n / 2));
+            }
+        }
+        range_sf_ = std::max(d_hat - range_closed_, 0.0);
+    }
+
     // Hampel identifier over the 5-window w (n = valid count): the NEWEST
     // sample passes through unless it deviates > max(3.5*1.4826*MAD, 0.03 rad)
     // from the window median — then the median replaces it. Angle-wrapped.
@@ -1585,8 +1702,15 @@ private:
         return e;
     }
 
+    // `scale` multiplies the demand inside the clamp: the azimuth channel's kinematic factor
+    // (cos of the sight line's elevation), 1 for the elevation channel. The clamp is on the command
+    // as the channel gives it out - the azimuth command is a horizontal acceleration, and the
+    // factor is what the rotation of a steep sight line needs of it, not an attenuation. Until
+    // 2026-12-21 the factor came after the clamp, and the ceiling of the azimuth command was
+    // a_lat_max x cos(el): 9 m/s^2 at 60 deg, where a hand-held launch against an orbit of 20 m at
+    // 8 m/s needs 11-14 (it hit 3 of 19 against 13 of 13 with the ceiling doubled).
     double channelCmd(double x2_f, double d_hat, double eta, double b0,
-                      double vc_own, double* pn_out = nullptr, double* bias_out = nullptr) const {
+                      double vc_own, double scale, double* pn_out = nullptr, double* bias_out = nullptr) const {
         // x2_f: CONTROL-side (EMA-smoothed) lam_dot.
         // PN product on the OWNSHIP closing speed (survey 2026-11-20, passive-
         // seeker practice): a = N*Vc_own*lam_dot with Vc_own = v_own . e_R —
@@ -1618,18 +1742,28 @@ private:
                     -p_.a_ff_max, p_.a_ff_max)
             : 0.0;
         const double a_sm = p_.k_nl * std::tanh(x2_f / p_.delta_nl);
-        return clamp(a_pn + a_dff + a_sm, -p_.a_lat_max, p_.a_lat_max);
+        return clamp((a_pn + a_dff + a_sm) * scale, -p_.a_lat_max, p_.a_lat_max);
     }
 
     LesoParams p_;
     MultiRateLESO3 az_, el_;
     EtaFilter eta_;
     EtaSlopeEstimator slope_;       // the expansion estimate (LesoParams::eta_estimator)
-    double fx_latest_ = 0.0;        // px, focal length of the last accepted frame
     double x2_az_f_ = 0.0;         // control-side smoothed lam_dot
     double x2_el_f_ = 0.0;
     double eta_ema_ = 0.0;                      // authority-ramp eta EMA
-    bool   sft_bpx_ok_ = false;                 // direct bbox terminal trigger (latched)
+    bool   sft_range_ok_ = false;               // SFT's scale-free range gate (latched)
+    // the scale-free range (updateRange)
+    struct RangeSample { double t = 0.0; double de_ramped = 0.0; };
+    std::array<RangeSample, kRangeRing> range_ring_{};
+    int range_n_ = 0, range_head_ = 0;          // samples in the ring, index of the next write
+    double range_closed_ = 0.0;                 // X(t): ownship closing displacement since the reset
+    double range_sf_ = 0.0, range_raw_ = 0.0;   // m, the smoothed range and the last quotient
+    bool range_valid_ = false, range_measured_ = false;
+    bool has_range_t_ = false;                 // a tick has run since the reset
+    double t_range_prev_ = 0.0;                // ... the time of the last one (the displacement's time base)
+    bool has_held_ = false;                     // a box was seen before the observer's first measurement
+    double held_az_ = 0.0, held_el_ = 0.0;      // ... its line of sight
     double size_hist_[5] = {0, 0, 0, 0, 0};   // median-of-5 size prefilter
     int size_idx_ = 0;
     bool reinit_pending_ = false;    // a marked frame was seen; it reaches the expansion estimator with the next frame accepted

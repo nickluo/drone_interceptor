@@ -398,8 +398,11 @@ namespace
                         "without the cap the reference runs four times faster (max_att_rate 2.0)");
         }
         // the forward tilt keeps the common governor: with the lateral cap its reference is the
-        // one without it, and its first step after the release (the attitude EMA's: 0.0096 rad
-        // here) is well past the 0.005 rad the lateral cap's own would have allowed
+        // one without it, and its first step after the release (the attitude EMA's: 0.0067 rad
+        // here) is past the 0.005 rad the lateral cap's own would have allowed. (0.0096 rad
+        // until 2026-12-21: the leso backend's launch quarantine now runs its axial law at the
+        // 0.88 speed floor - the level every recorded dash flies -, where a_fwd is
+        // K_fwd x (v_des_eff x 0.12 - deadband) = 3.5 m/s^2 on the 25 m/s^2 climb demand.)
         AdvancedHybridController u = launch(OFF), v = launch(Settings{0.0, 0.0, 0.5});
         for (int i = 0; i < HELD + 2; ++i) {
             Frame f;
@@ -410,7 +413,8 @@ namespace
             near(v.last_debug_.tilt_fwd, u.last_debug_.tilt_fwd, 1e-12,
                  "the forward tilt keeps the common governor: the lateral cap does not hold it back");
             if (i == HELD)
-                require(v.last_debug_.tilt_fwd > 0.75 * 0.01, "this check wants the forward reference's first step past the lateral cap's");
+                require(v.last_debug_.tilt_fwd > 0.006 && v.last_debug_.tilt_fwd < 0.0075,
+                        "this check wants the forward reference's first step past the lateral cap's");
         }
         // the thrust is not the cap's business
         AdvancedHybridController c = launch(OFF), d = launch(Settings{0.0, 0.0, 0.5});

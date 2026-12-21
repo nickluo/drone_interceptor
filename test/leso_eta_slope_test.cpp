@@ -652,123 +652,327 @@ namespace
         near(levelOf(-20.0, 15), 0.5, 1e-12, "shrinking 20 /s: the level is held at 1 / 2, not collapsed");
     }
 
-    // ---- 4. through LesoStack: the b0 sources ---------------------------------------------------
+    // ---- 4. through LesoStack: the scale-free range and b0 = 1 / R_sf ---------------------------
     void testStackSources()
     {
         // Frames at 30 Hz, one control step per frame 90 ms after its stamp, noise-free closing
-        // at 20 m/s: the median-of-5 width lags by two frames plus the latency, the carried
-        // width does not.
-        auto run = [](leso::LesoParams::B0Source source, double* eta_ratio, double* b0_carried_ratio, double* b0_eta_ratio) {
+        // at 20 m/s (the target does not move radially): b0 x the true range (90 ms on) is 1 at
+        // 15 m; with the tracker's size filter undone it is back at the truth too.
+        auto run = [](double size_tau, bool filtered, double window, double* eta_ratio, double* range_ratio) {
             leso::LesoParams p;
             p.quarantine_s = 0.0; p.wo = 8.0; p.N = 5.0; p.N_low = 4.0; p.x2_ctrl_tau = 0.08; p.x2_deadband = 0.004; p.a_lat_max = 14.0;
-            p.b0_source = source;
-            p.eta_size_tau = 0.0;                           // exact sizes, nothing to undo
+            p.eta_size_tau = size_tau;
+            p.range_window_s = window;
             leso::LesoStack st(p);
+            SizeFilter filter{0.25};
             const double fx = 1057.0;
             for (int k = 0; k < 150; ++k) {
                 const double t = 300.0 + k * (1.0 / 30.0), tau = k * (1.0 / 30.0);
                 const double R = 60.0 - 20.0 * tau;
-                st.visionUpdate(0.2, 0.1, W * fx / R, fx, t, t, 1.35 * W * fx / R);
-                const auto out = st.step(t + 0.09, 0.01, Eigen::Vector3d::Zero(), W, 20.0, 20.0);
+                double w = W * fx / R, h = 1.35 * W * fx / R;
+                if (filtered)
+                    filter.apply(w, h);
+                st.visionUpdate(0.2, 0.1, w, fx, t, t, h);
+                const auto out = st.step(t + 0.09, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
                 if (out.valid && R < 15.0) {                        // first frame past 15 m: the truth is 90 ms on
                     *eta_ratio = out.eta / (20.0 / (R - 1.8));
-                    *b0_carried_ratio = out.b0 * (R - 1.8);
-                    *b0_eta_ratio = out.b0_eta * (R - 1.8);
+                    *range_ratio = out.b0 * (R - 1.8);
                     return out.b0 * (R - 1.8);
                 }
             }
             return 0.0;
         };
-        double er = 0, bc = 0, be = 0;
-        const double median = run(leso::LesoParams::B0Source::SizeMedian, &er, &bc, &be);
-        const double carried = run(leso::LesoParams::B0Source::SizeEta, &er, &bc, &be);
-        const double fromEta = run(leso::LesoParams::B0Source::Eta, &er, &bc, &be);
-        check(median < 0.90 && median > 0.70, "median-of-5 width over the prior at 15 m: 10-30% low (lag)");
-        check(std::abs(carried - 1.0) < 0.03, "the same width carried over the latency: within 3% at 15 m");
-        check(std::abs(fromEta - 1.0) < 0.08, "eta / closing speed: within 8% here (the target does not move radially)");
-        std::printf("  [info] 1/R x true R at 15 m, noise-free closing: median width %.3f, carried width %.3f, eta / Vc %.3f\n", median, carried, fromEta);
-        // the legacy configuration routes the median-of-5 width and the EtaFilter's expansion to
-        // b0 and eta (their values, against the committed stack: testLegacyPinned)
-        leso::LesoParams p;
-        p.quarantine_s = 0.0;
-        p.eta_size_tau = 0.0;
-        p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
-        p.b0_source = leso::LesoParams::B0Source::SizeMedian;
-        leso::LesoStack st(p);
-        const double fx = 1057.0;
-        for (int k = 0; k < 40; ++k)
-            st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 400.0 + k * (1.0 / 30.0), 400.0 + k * (1.0 / 30.0));
-        const auto out = st.step(401.4, 0.01, Eigen::Vector3d::Zero(), W, 20.0, 20.0);
-        check(out.valid && out.b0 == out.b0_median, "legacy settings: b0 is the median-of-5 value");
-        check(out.eta == out.eta_legacy, "legacy settings: eta is the EtaFilter's");
-        check(out.b0 >= 0.02 && out.b0 <= 2.0, "legacy b0 clamps");
-        // the eta / Vc source: eta over the closing speed, over the floor when the speed is
-        // below it or not finite (never NaN)
-        p.eta_estimator = leso::LesoParams::EtaEstimator::Slope;
-        p.b0_source = leso::LesoParams::B0Source::Eta;
-        p.vc_own_floor = 6.0;
-        leso::LesoStack st2(p);
-        for (int k = 0; k < 60; ++k)
-            st2.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 500.0 + k / 30.0, 500.0 + k / 30.0);
-        const leso::LesoOutput finite = st2.step(501.99, 0.01, Eigen::Vector3d::Zero(), W, 20.0, 20.0);
-        const leso::LesoOutput slow = st2.step(502.00, 0.01, Eigen::Vector3d::Zero(), W, 20.0, 2.0);
-        const leso::LesoOutput nanSpeed = st2.step(502.01, 0.01, Eigen::Vector3d::Zero(), W, 20.0, std::nan(""));
-        const leso::LesoOutput infSpeed = st2.step(502.02, 0.01, Eigen::Vector3d::Zero(), W, 20.0, std::numeric_limits<double>::infinity());
-        check(finite.valid && finite.eta > 0.5 && finite.eta < 2.0, "eta / Vc source: the estimate is up after 2 s of frames");
-        check(std::abs(finite.b0 - finite.eta / 20.0) < 1e-12 && finite.b0 == finite.b0_eta, "eta / Vc source: b0 is eta over the closing speed");
-        check(std::abs(slow.b0 - slow.eta / 6.0) < 1e-12, "a closing speed under the floor: b0 is eta over the floor");
-        check(std::isfinite(nanSpeed.b0) && std::isfinite(infSpeed.b0) && std::isfinite(infSpeed.eta) && std::isfinite(nanSpeed.eta),
-              "a closing speed that is not finite: b0 and eta stay finite");
-        check(std::abs(nanSpeed.b0 - nanSpeed.eta / 6.0) < 1e-12 && std::abs(infSpeed.b0 - infSpeed.eta / 6.0) < 1e-12,
-              "a closing speed that is not finite: b0 is eta over the floor");
-        // The node's defaults (slope estimator, carried width, the tracker's size filter undone)
-        // on sizes that went through that filter: back at the truth at 15 m. With the undo off
-        // (the configuration of 2026-11-30 night) both are low.
-        auto runFiltered = [](double tau) {
-            leso::LesoParams q;
-            q.quarantine_s = 0.0; q.wo = 8.0; q.N = 5.0; q.N_low = 4.0; q.x2_ctrl_tau = 0.08; q.x2_deadband = 0.004; q.a_lat_max = 14.0;
-            q.eta_size_tau = tau;
-            leso::LesoStack stack(q);
-            SizeFilter filter{0.25};
-            const double fx = 1057.0;
-            for (int k = 0; k < 150; ++k) {
-                const double t = 300.0 + k / 30.0, R = 60.0 - 20.0 * k / 30.0;
-                double w = W * fx / R, h = 1.35 * W * fx / R;
-                filter.apply(w, h);
-                stack.visionUpdate(0.2, 0.1, w, fx, t, t, h);
-                const auto out = stack.step(t + 0.09, 0.01, Eigen::Vector3d::Zero(), W, 20.0, 20.0);
-                if (out.valid && R < 15.0)                        // the truth is 90 ms on
-                    return std::pair<double, double>(out.b0 * (R - 1.8), out.eta * (R - 1.8) / 20.0);
-            }
-            return std::pair<double, double>(0.0, 0.0);
-        };
-        const auto undone = runFiltered(0.10), plain = runFiltered(0.0);
+        double er = 0, rr = 0;
+        const double exact = run(0.0, false, 0.6, &er, &rr);
+        const double raw = run(0.0, false, 0.0, &er, &rr);
+        // (the parabola is fitted to a function with a third derivative: a few per cent at
+        // 15 m, as the carried width had)
+        check(std::abs(exact - 1.0) < 0.05 && exact > 0.0 && std::abs(exact - raw) < 0.02,
+              "scale-free range, noise-free closing: 1/R_sf x true R within 5 % at 15 m (smoothed), within 2 % of the raw quotient");
+        check(std::abs(raw - 1.0) < 0.05 && raw > 0.0, "scale-free range, noise-free closing: the raw quotient within 5 %");
+        std::printf("  [info] 1/R_sf x true R at 15 m, noise-free closing: smoothed %.3f, raw %.3f\n", exact, raw);
+        const auto undone = std::pair<double, double>(run(0.10, true, 0.6, &er, &rr), er);
+        double er2 = 0, rr2 = 0;
+        const double plain = run(0.0, true, 0.6, &er2, &rr2);
         check(std::abs(undone.first - 1.0) < 0.02 && std::abs(undone.second - 1.0) < 0.03,
-              "node defaults on tracker-filtered sizes at 15 m: 1/R within 2 %, expansion within 3 %");
-        check(plain.first < 0.95 && plain.second < 0.95 && plain.first > 0.75 && plain.second > 0.75,
-              "the same sizes with the undo off: 1/R and the expansion 5-25 % low");
-        std::printf("  [info] node defaults on tracker-filtered sizes at 15 m: 1/R x R %.3f, eta / true %.3f; undo off: %.3f, %.3f\n",
-                    undone.first, undone.second, plain.first, plain.second);
+              "node defaults on tracker-filtered sizes at 15 m: 1/R_sf within 2 %, expansion within 3 %");
+        check(plain < 0.95 && er2 < 0.95 && plain > 0.75 && er2 > 0.75,
+              "the same sizes with the undo off: 1/R_sf and the expansion 5-25 % low");
+        std::printf("  [info] node defaults on tracker-filtered sizes at 15 m: 1/R_sf x R %.3f, eta / true %.3f; undo off: %.3f, %.3f\n",
+                    undone.first, undone.second, plain, er2);
+        const double fx = 1057.0;
+
+        // before the first fit: no range, b0 = 0 (the ownship lateral acceleration is x3's for those frames)
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 0.0;
+            leso::LesoStack st(p);
+            st.visionUpdate(0.2, 0.1, W * fx / 60.0, fx, 100.0, 100.0);
+            const leso::LesoOutput out = st.step(100.0, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            check(out.valid && !out.range_valid && !out.range_measured && out.range_sf == 0.0 &&
+                  out.b0 == 0.0 && out.t_go == 0.0 && st.rangeSf() == 0.0 && !st.rangeValid(),
+                  "before the first fit: no scale-free range, b0 = 0, no time-to-go");
+        }
+        // b0 is exactly 1 / R_sf within the clamps; a closing speed under the floor or not finite
+        // measures nothing: the range is carried on at the ownship closing speed, everything finite
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 0.0; p.eta_size_tau = 0.0; p.range_window_s = 0.0;    // the raw quotient: an exact dead-reckoning
+            leso::LesoStack st(p);
+            for (int k = 0; k < 60; ++k)
+                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 500.0 + k / 30.0, 500.0 + k / 30.0),
+                    st.step(500.0 + k / 30.0, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            const leso::LesoOutput finite = st.step(501.99, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            check(finite.valid && finite.range_valid && finite.range_measured && finite.range_sf > 5.0,
+                  "after 2 s of frames at 20 m/s: the scale-free range is valid and measured");
+            check(finite.b0 == std::clamp(1.0 / std::max(finite.range_sf, 1e-3), 0.005, 2.0) && finite.b0 > 0.0,
+                  "b0 is 1 / R_sf within the clamps");
+            check(std::abs(finite.t_go * finite.eta - 1.0) < 1e-12, "t_go is 1 / eta");
+            const leso::LesoOutput slow = st.step(502.00, 0.01, Eigen::Vector3d::Zero(), 20.0, 2.0);
+            check(!slow.range_measured && slow.range_valid && std::abs(slow.range_sf - (finite.range_sf - 0.02)) < 1e-12 &&
+                  std::abs(slow.b0 - 1.0 / (finite.range_sf - 0.02)) < 1e-12,
+                  "a closing speed under the floor: nothing measured, the range carried on at 2 m/s");
+            const leso::LesoOutput nanSpeed = st.step(502.01, 0.01, Eigen::Vector3d::Zero(), 20.0, std::nan(""));
+            const leso::LesoOutput infSpeed = st.step(502.02, 0.01, Eigen::Vector3d::Zero(), 20.0, std::numeric_limits<double>::infinity());
+            check(std::isfinite(nanSpeed.b0) && std::isfinite(infSpeed.b0) && std::isfinite(nanSpeed.range_sf) && std::isfinite(infSpeed.range_sf) &&
+                  nanSpeed.range_sf == slow.range_sf && infSpeed.range_sf == slow.range_sf && !nanSpeed.range_measured,
+                  "a closing speed that is not finite: the range holds, b0 and the range stay finite");
+            // a long fit gap: the range is dead-reckoned to zero and stops there
+            leso::LesoOutput last;
+            for (int k = 0; k < 400; ++k)
+                last = st.step(502.03 + k * 0.01, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            check(last.range_valid && !last.range_measured && last.range_sf == 0.0 && last.b0 == 2.0,
+                  "a fit gone stale: the range is carried on at the ownship closing speed, down to 0 (b0 at its clamp)");
+        }
+        // a reset drops the range with everything else: a second engagement starts without one,
+        // whatever the first measured, and the carried quotient is gone too
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 0.0; p.eta_size_tau = 0.0;
+            leso::LesoStack st(p);
+            for (int k = 0; k < 60; ++k)
+                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 300.0 + k / 30.0, 300.0 + k / 30.0),
+                    st.step(300.0 + k / 30.0, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            check(st.rangeValid(), "before the reset: a range");
+            st.reset(400.0, false);
+            const leso::LesoOutput after = st.step(400.0, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            check(!after.range_valid && !after.range_measured && after.range_sf == 0.0 && after.range_raw == 0.0 &&
+                  !st.rangeValid() && !after.valid && after.b0 == 0.0,
+                  "after a reset: no range, nothing measured, the quotient gone, the observer waiting for its first measurement");
+        }
+        // one outlier box (3x its size: a tracker re-fitting it, not expansion) leaves the range
+        // where it would have been without it
+        {
+            auto run = [fx](bool glitch) {
+                leso::LesoParams p;
+                p.quarantine_s = 0.0; p.eta_size_tau = 0.0; p.range_window_s = 0.6;
+                leso::LesoStack st(p);
+                for (int k = 0; k < 75; ++k) {
+                    const double t = 600.0 + k / 30.0, R = 60.0 - 20.0 * k / 30.0;
+                    st.visionUpdate(0.2, 0.1, W * fx / R * (glitch && k == 70 ? 3.0 : 1.0), fx, t, t);
+                    st.step(t, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+                }
+                return st.step(602.5, 1.0 / 60.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            };
+            const leso::LesoOutput clean = run(false), with = run(true);
+            check(clean.range_valid && clean.range_measured && std::abs(clean.range_sf - 10.0) < 0.5 &&
+                  std::abs(with.range_sf - clean.range_sf) < 0.02 && std::abs(with.b0 - clean.b0) < 1e-4 &&
+                  with.eta_gate_frames == 1,
+                  "a box 3x its size for one frame: gated, the scale-free range and b0 as without it");
+        }
+        // the launch quarantine: the expansion estimator is fed, but nothing is measured and no
+        // range exists until the quarantine is over (the box growth lags the launch acceleration);
+        // the observer is not touched either
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 2.5; p.eta_size_tau = 0.0;
+            leso::LesoStack st(p);
+            st.reset(100.0, true);
+            double measured_at = -1.0, valid_at = -1.0, first_range = -1.0;
+            bool leak = false;
+            for (int k = 0; k < 300; ++k) {
+                const double t = 100.0 + k / 30.0, tau = k / 30.0;
+                const double vc = std::min(20.0, 4.0 * tau);             // reaches the 6 m/s floor at 1.5 s
+                const double R = 70.0 - 2.0 * tau * tau;                 // the integral of the closing speed
+                st.visionUpdate(0.2, 0.1, W * fx / R, fx, t, t);
+                const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, vc);
+                if (tau < 2.5 - 1e-9) {
+                    check(!out.valid && out.lam_az == 0.2 && out.lam_el == 0.1, "quarantine: the observer is held; the measured sight line is given out");
+                    leak = leak || out.range_valid || out.range_measured || out.range_sf != 0.0;
+                }
+                if (out.range_measured && measured_at < 0.0) { measured_at = tau; first_range = out.range_sf; }
+                if (out.range_valid && valid_at < 0.0) valid_at = tau;
+            }
+            check(!leak, "quarantine: no range and nothing measured while the quarantine lasts");
+            check(measured_at >= 2.49 && measured_at < 2.6 && valid_at == measured_at,
+                  "quarantine: the range is first measured, and valid, once the quarantine is over");
+            check(std::abs(first_range - 57.5) < 4.0,        // 57.5 m: the closing speed's integral, 2.5 s in
+                  "quarantine: the first range is the closing speed over the expansion, at the true range");
+            std::printf("  [info] launch quarantine (2.5 s): first measured range %.1f m at %.2f s (57.5 m true)\n", first_range, measured_at);
+        }
+        // the legacy configuration (the size Kalman filter's expansion) forms the range too: b0 and
+        // eta are that filter's, never the width's
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 0.0;
+            p.eta_size_tau = 0.0;
+            p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
+            leso::LesoStack st(p);
+            for (int k = 0; k < 60; ++k)
+                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 400.0 + k * (1.0 / 30.0), 400.0 + k * (1.0 / 30.0)),
+                    st.step(400.0 + k * (1.0 / 30.0), 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            const auto out = st.step(401.4, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            check(out.valid && out.eta == out.eta_legacy && out.range_valid && out.b0 > 0.0,
+                  "legacy settings: eta is the EtaFilter's, and the range is formed from it");
+            check(out.b0 >= 0.005 && out.b0 <= 2.0 && out.b0 == std::clamp(1.0 / std::max(out.range_sf, 1e-3), 0.005, 2.0),
+                  "legacy b0 is 1 / R_sf within the clamps");
+        }
+        // a box that shrinks (the target is passed: the expansion turns negative) measures nothing:
+        // no time-to-go, the range carried on at the ownship closing speed
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 0.0; p.eta_size_tau = 0.0; p.range_window_s = 0.0;
+            leso::LesoStack st(p);
+            const double top = W * fx / (60.0 - 20.0 * 59 / 30.0);
+            leso::LesoOutput out;
+            for (int k = 0; k < 75; ++k) {
+                const double t = 800.0 + k / 30.0;
+                const double size = (k < 60) ? W * fx / (60.0 - 20.0 * k / 30.0) : top * (1.0 - 0.02 * (k - 59));
+                st.visionUpdate(0.2, 0.1, size, fx, t, t);
+                out = st.step(t, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            }
+            check(out.range_valid && !out.range_measured && out.eta <= 0.0 && out.t_go == 0.0 &&
+                  std::isfinite(out.range_sf) && out.range_sf >= 0.0 && std::isfinite(out.b0),
+                  "a shrinking box: the expansion is not positive, nothing measured, the range carried on");
+        }
+        // far beyond anything real (a quotient of 600 m): b0 stops at its lower clamp
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 0.0; p.eta_size_tau = 0.0; p.range_window_s = 0.0;
+            leso::LesoStack st(p);
+            leso::LesoOutput out;
+            for (int k = 0; k < 90; ++k) {
+                const double t = 900.0 + k / 30.0;
+                st.visionUpdate(0.2, 0.1, 100.0 * std::pow(1.002, k), fx, t, t);     // 0.06 /s
+                out = st.step(t, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
+            }
+            check(out.range_valid && out.range_measured && out.range_sf > 200.0 && out.b0 == 0.005,
+                  "a quotient beyond 200 m: b0 at its lower clamp (0.005)");
+        }
+        // a target three times as wide at the same range: the same sight line, the same expansion,
+        // box sizes x3 - b0, the range and both commands are the same (no width enters the stack)
+        {
+            leso::LesoParams p;
+            p.quarantine_s = 0.0; p.wo = 8.0; p.N = 5.0; p.N_low = 4.0; p.x2_ctrl_tau = 0.08; p.x2_deadband = 0.004; p.a_lat_max = 14.0;
+            p.eta_size_tau = 0.0;
+            leso::LesoStack narrow(p), wide(p);
+            double worst = 0.0;
+            for (int k = 0; k < 120; ++k) {
+                const double t = 700.0 + k / 30.0, R = 60.0 - 15.0 * k / 30.0;
+                const double az = 0.3 + 0.1 * std::sin(0.5 * k / 30.0), el = 0.2 + 0.05 * std::cos(0.3 * k / 30.0);
+                narrow.visionUpdate(az, el, 100.0 * 60.0 / R, fx, t, t, 110.0 * 60.0 / R);
+                wide.visionUpdate(az, el, 300.0 * 60.0 / R, fx, t, t, 330.0 * 60.0 / R);
+                const Eigen::Vector3d a_world(3.0 * std::sin(0.2 * k), -2.0 * std::cos(0.1 * k), 1.0);
+                const auto a = narrow.step(t + 0.002, 1.0 / 30.0, a_world, 20.0, 15.0);
+                const auto b = wide.step(t + 0.002, 1.0 / 30.0, a_world, 20.0, 15.0);
+                if (k > 40 && a.valid && b.valid && a.range_valid && b.range_valid)
+                    worst = std::max(worst, std::max(std::abs(a.b0 - b.b0), std::max(std::abs(a.range_sf - b.range_sf),
+                                std::max(std::abs(a.a_az - b.a_az), std::abs(a.a_el - b.a_el)))));
+            }
+            check(worst < 1e-9, "a target three times as wide: b0, the scale-free range and the commands are the same");
+            std::printf("  [info] width x3 at the same range: largest difference of b0, range, a_az, a_el %.1e\n", worst);
+        }
+        // The azimuth clamp bounds the command the channel gives out: the kinematic factor sits
+        // inside it, so the ceiling of the horizontal command is a_lat_max x att at any elevation of
+        // the sight line (until 2026-12-21 the factor came after the clamp: a_lat_max x cos(el) x att).
+        {
+            // a target dead ahead at a fixed elevation, the sight line sweeping in azimuth at 0.5 rad/s,
+            // the box growing at `eta` a second, the craft closing at 15 m/s: a saturated azimuth channel
+            auto saturated = [](double el_deg, double eta, bool ground_launch, double sweep = 0.5) {
+                leso::LesoParams p;
+                p.quarantine_s = 0.0; p.eta_size_tau = 0.0; p.N = 5.0; p.N_low = 4.0; p.a_lat_max = 18.0;
+                p.att_eta_on = 0.1; p.att_eta_tau = 0.1; p.x2_ctrl_tau = 0.02; p.x2_deadband = 0.004;
+                p.az_zenith_cos2 = false;
+                leso::LesoStack st(p);
+                const double t0 = 1000.0, el = el_deg * std::acos(-1.0) / 180.0, fx = 1057.0, W = 1.3;
+                st.reset(t0, ground_launch);
+                leso::LesoOutput out;
+                for (int k = 0; k < 400; ++k) {                       // 4 s at 100 Hz, a frame every third tick
+                    const double t = t0 + k * 0.01, tau = k * 0.01;
+                    if (k % 3 == 1)
+                        st.visionUpdate(sweep * tau, el, 100.0 * std::exp(eta * tau), fx, t, t);
+                    out = st.step(t + 0.002, 0.01, Eigen::Vector3d::Zero(), 20.0, 15.0);
+                }
+                return out;
+            };
+            const leso::LesoOutput level = saturated(0.0, 0.30, true);
+            const leso::LesoOutput steep = saturated(60.0, 0.30, true);
+            const leso::LesoOutput overhead = saturated(75.0, 0.30, true, 1.5);      // a faster sweep: 1.5 rad/s
+            check(level.valid && steep.valid && overhead.valid && std::abs(level.att - 1.0) < 1e-9 &&
+                  std::abs(steep.att - 1.0) < 1e-9 && std::abs(overhead.att - 1.0) < 1e-9,
+                  "azimuth clamp: the observer is valid and the channels at full authority after 4 s");
+            check(std::abs(level.a_pn_az * 1.0) > 18.0 && std::abs(steep.a_pn_az * std::cos(std::acos(-1.0) / 3.0)) > 18.0,
+                  "azimuth clamp: the demand is above the clamp at both elevations");
+            check(std::abs(std::abs(level.a_az) - 18.0) < 1e-9, "azimuth clamp: a level sight line saturates at a_lat_max");
+            check(std::abs(std::abs(steep.a_az) - 18.0) < 1e-9,
+                  "azimuth clamp: a 60 deg sight line saturates at a_lat_max too (was 9: the clamp, then cos(el))");
+            check(std::abs(std::abs(overhead.a_az) - 18.0) < 1e-9,
+                  "azimuth clamp: so does a 75 deg sight line (was 4.7)");
+            check(std::abs(steep.a_el) < 0.5 && std::abs(steep.lam_el_dot) < 0.01,
+                  "azimuth clamp: the elevation channel is untouched by the sight line's elevation");
+            // where the channel does not saturate the factor still shapes the demand: the command is the
+            // kinematic one (the azimuth demand x cos(el)), 9.5 at 75 deg against the 18 of a dropped factor
+            const leso::LesoOutput demand75 = saturated(75.0, 0.30, true);
+            const double kin75 = std::cos(75.0 * std::acos(-1.0) / 180.0);
+            const double sm75 = 0.5 * std::tanh(0.5 / 0.05);                     // the channel's small-signal term k_nl tanh(x2 / delta_nl)
+            check(std::abs(std::abs(demand75.a_az) - (std::abs(demand75.a_pn_az) + sm75) * kin75) < 0.02 &&
+                  std::abs(std::abs(demand75.a_az) - 9.5) < 0.1 && std::abs(demand75.a_pn_az) > 30.0,
+                  "azimuth clamp: unsaturated, the command is the demand x cos(el) - the factor is no longer a second ceiling");
+            // the attenuations still bound it: not a ground launch (no floor of 1.0), a slow box (eta 0.05
+            // against att_eta_on 0.1): the far-range ramp holds the channel at att_far = 0.15 + 0.85 x 0.5
+            const leso::LesoOutput far60 = saturated(60.0, 0.05, false);
+            check(far60.valid && std::abs(far60.att - 0.575) < 0.02 &&
+                  std::abs(std::abs(far60.a_az) - 18.0 * far60.att) < 1e-9,
+                  "azimuth clamp: the channel's attenuation still scales the ceiling (a_lat_max x att)");
+            // and the elevation command is as before: the clamp on its own demand
+            check(steep.a_el == 0.0, "azimuth clamp: elevation command unchanged (a dead-constant elevation)");
+            std::printf("  [info] azimuth clamp: a_az at a saturated demand - level %.3f, 60 deg %.3f, 75 deg %.3f; far 60 deg %.3f at att %.3f\n",
+                        std::abs(level.a_az), std::abs(steep.a_az), std::abs(overhead.a_az), std::abs(far60.a_az), far60.att);
+        }
     }
 
-    // ---- 5. the legacy configuration is the stack of before 2026-12-01, pinned ----------------------
-    // Values of git HEAD's src/leso_guidance.h (the stack before the eta / b0 source change), in
-    // its legacy configuration, on the engagement of leso_legacy_scenario.h (produced by compiling
-    // the committed header next to the working copy on that engagement). Any later edit that moves
-    // one of them changes what the acceptance profile flew until 2026-11-30.
+    // ---- 5. the legacy configuration, pinned ------------------------------------------------------
+    // The stack in its legacy configuration (the size Kalman filter's expansion), on the
+    // engagement of leso_legacy_scenario.h. Re-pinned on 2026-12-21, when the width prior left
+    // the stack: b0 is 1 / the scale-free range, formed from that filter's expansion, where it
+    // was the median-of-5 box width over estimation.w_guess; the fields that move with b0
+    // (Tick 702 field 0 was re-pinned the same afternoon, for the azimuth clamp's order: the
+    // kinematic factor now sits inside the clamp, 8.1213 where the clamp-then-factor gave 7.9788.)
+    // through the observer (x3, the rates, the commands, the innovations) moved with it, the
+    // rest (the fed measurements, eta, its EMA, the authorities) are as before. A generator for
+    // the table: leso_test::runEngagement on acceptanceParams with EtaEstimator::Kalman, the
+    // ticks below, leso_test::legacyFields, %.17g, NAN for NaN. Any later edit that moves one of
+    // them is a change of that configuration.
     struct LegacyPinned { int k; double v[leso_test::kLegacyFields]; };
     // Output of the committed stack: tick, then the fields in the order of leso_test::legacyFields
     // (a_az a_el yaw_rate_ff lam_az lam_el lam_az_dot lam_el_dot d_az d_el b0 eta att sft_active
     //  a_R_tau el_term_full vc_own x2_az_f x2_el_f eta_ema innov_az innov_el gs_az gs_el fed_az
     //  fed_el fed_t fed_ok a_pn_az a_bias_az); NAN where the stack produced NaN.
     const LegacyPinned LEGACY_PINNED[] = {
-        {299, {-1.9343080839049847, 1.0591290504560131, -0.067608330875802689, 0.57370085904060208, 0.19247386198525568, -0.067608330875802689, 0.010155431214864521, -0.15722647934461165, 0.038551034529987524, 0.086971692138568271, 1.9961789284916172, 0.50191053575419142, 0, 0, 0, 14.987468671679197, -0.056549472960718945, 0.014777778751187251, 0.63432981903992502, -0.00017557168170867499, -0.00067473036172668865, 1, 1, 0.57428303907448308, 0.19203941656405227, 102.98000000000152, 1, -4.2376672719937254, 0.64324764273849389}},
-        {330, {-2.7088512155780982, 0.37052887945401441, -0.10354264124562666, 0.54784334297381454, 0.19330818939161024, -0.10354264124562666, -0.0060802577351545166, -0.15722647934461165, 0.038551034529987524, 0.086971692138568271, 1.9961789284916172, 0.50191053575419142, 0, 0, 0, 15.348837209302323, -0.094219675788513604, -0.0021107246013049048, 1.2681689406121992, -0.00017557168170867499, -0.00067473036172668865, 1, 1, 0.57428303907448308, 0.19203941656405227, 102.98000000000152, 1, -7.230812327955694, 2.1042417575663253}},
-        {450, {-13.476768029998613, -4.3997847536463217, -0.31384568049656819, 0.39011087701067376, 0.19378692846638088, -0.31384568049656819, -0.080883431861532198, 2.9322447747866818, 3.0504198786941221, 2, 0.25, 1, 0, 0, 0, 16.363636363636363, -0.31318525270282194, -0.084729577638583756, 0.60426528022320269, 0.0095100507760723652, 0.0043274049841529882, 1, 1, 0.4006582153886315, 0.19736758883585384, 104.48000000000229, 1, -25.624247948412702, 3}},
-        {504, {-10.49802024698956, -3.4617651291560776, -0.22656378754009954, 0.31975851902596908, 0.18855018213201619, -0.22656378754009954, -0.047059445634991821, 4.3677694465758403, 3.5894942184755707, 2, 0.25, 0.77729521027919068, 0, 0, 0, 16.688741721854303, -0.22735803037929692, -0.048867049335794936, 0.36899718251717101, 0.0046523056517462358, 0.0025513263203033321, 1, 1, 0.32637892743040475, 0.19066999935418247, 105.02000000000257, 1, -18.97159723694795, 0}},
-        {645, {-3.8220159086238743, -1.7138428654839906, -0.26139636327087862, 0.19962726795810673, 0.15066151399778618, -0.26139636327087862, -0.18673222893732619, 0.019834623555280317, -0.0037229765049750841, 2, 0.25, 0.58671823687794755, 0, 0, 0, 17.315436241610737, -0.071854729444897292, -0.030589720716224594, 0.25689308051643978, 0.0018376099739796925, -0.00034492102859259854, 1, 1, 0.20441657339731928, 0.1533081090622036, 106.43000000000329, 1, -6.2209799318065437, 0}},
-        {702, {7.9835225765777951, 8.1213382539661545, -0.032736204069329908, 0.20008008893421203, 0.1298720807955083, -0.032736204069329908, -0.077141978820904858, 3.6268667687825289, 2.3860957872127613, 2, 0.25, 0.58009558956901097, 0, 0, 0, NAN, -0.093821757457152571, -0.11307939080984646, 0.25299740562883, 0.0071338155272318571, 0.0042178471303700449, 1, 1, 0.20420892355212639, 0.13345225756678608, 107.00000000000358, 1, NAN, 0}},
-        {880, {8.0620884485583808, -0.83621843513342298, 0.26562311767365887, 0.37938882953494973, 0.06374088009584418, 0.26562311767365887, -0.013965837343951005, -0.019745056010823228, 1.2486976786196997, 2, 0.25, 0.57822123969494643, 0, 0, 0, 17.959183673469386, 0.27747635966215634, -0.014531141137225359, 0.2518948468793803, -0.0080911467698957518, 0.00015641452881735851, 1, 1, 0.37545044559140245, 0.06381701522061084, 108.8000000000045, 1, 24.916244541091586, 0}},
+        {299, {-1.866973535520736, 1.0278074060649545, -0.069930207016659696, 0.57358156925191406, 0.19259254027709027, -0.069930207016659696, 0.013181232485567696, -0.12774821614412751, 0.019915826691666402, 0.046762962925877546,
+                1.9961789284916172, 0.50191053575419142, 0, 0, 0, 14.987468671679197, -0.05992871049633644, 0.017867177378960042, 0.63432981903992502, 2.2658557090826648e-05, -0.00086045872881421182, 1, 1, 0.57428303907448308, 0.19203941656405227, 102.98000000000152, 1, -4.4908983554898736, 1.0465195878197431}},
+        {330, {-2.4807226710948709, -0.17913137520648989, -0.095678111280297837, 0.54807572484040801, 0.19345330502658073, -0.095678111280297837, -0.01819118677688903, -0.12774821614412751, 0.019915826691666402, 0.18542390111237753,
+                1.9961789284916172, 0.50191053575419142, 0, 0, 0, 15.348837209302323, -0.08943794388208566, -0.0076727448233104923, 1.2681689406121992, 2.2658557090826648e-05, -0.00086045872881421182, 1, 1, 0.57428303907448308, 0.19203941656405227, 102.98000000000152, 1, -6.8638422049042473, 2.2040836667715586}},
+        {450, {-8.8318508741775243, 3.7271635152000329, -0.14291760546018881, 0.3979775622405996, 0.19784878171254569, -0.14291760546018881, 0.0020953747235504085, 0.01435919181050801, 0.071761268213099944, 0.016713549202966384,
+                0.25, 1, 0, 0, 0, 16.363636363636363, -0.14287796709913292, 0.0079267633149886999, 0.60426528022320269, -0.00035255707666836944, -0.00092851634088036983, 1, 1, 0.4006582153886315, 0.19736758883585384, 104.48000000000229, 1, -11.690015489929056, 3}},
+        {504, {-8.9998707338436272, -1.2571192220444536, -0.13937703504198587, 0.32383860192575409, 0.18996905348366433, -0.13937703504198587, -0.01692298435364803, 0.033227806584512153, 0.019828190147232312, 0.016346419319988644,
+                0.25, 0.77729521027919068, 0, 0, 0, 16.688741721854303, -0.13795321891206935, -0.01737919024516741, 0.36899718251717101, -0.00050334689564102142, 0.00075163533117961201, 1, 1, 0.32637892743040475, 0.19066999935418247, 105.02000000000257, 1, -11.511328200609759, 0}},
+        {645, {-1.1168430000372191, -0.93612094890523156, -0.005843918633761395, 0.2047262039389085, 0.15416871183936157, -0.005843918633761395, -0.011088884812491715, -0.0091636218461479367, -0.023684221559975831, 0.015692057476751502,
+                0.25, 0.58671823687794755, 0, 0, 0, 17.315436241610737, -0.020294998643380722, -0.016580962125665597, 0.25689308051643978, -0.00084897819488874426, -0.0021942620510672639, 1, 1, 0.20441657339731928, 0.1533081090622036, 106.43000000000329, 1, -1.7570837751651764, 0}},
+        {702, {8.1213382539661545, 8.1213382539661545, 0.025078291625319622, 0.2041193409327931, 0.13245147988601047, 0.025078291625319622, -0.041245783665578774, 0.098785921919181091, -0.0048684032173966132, 0.015447149671086525,
+                0.25, 0.58009558956901097, 0, 0, 0, NAN, 0.014170722191222283, -0.043089169263638996, 0.25299740562883, 0.0011708217308653845, 0.00037589048402286718, 1, 1, 0.20420892355212639, 0.13345225756678608, 107.00000000000358, 1, NAN, 0}},
+        {880, {7.6909752561112228, -2.3266928131786155, 0.14326144869144031, 0.37556301612841775, 0.062997115070136625, 0.14326144869144031, -0.037071042761496885, 0.036538394009489633, 0.015781974163610893, 0.015084241898156252,
+                0.25, 0.57822123969494643, 0, 0, 0, 17.959183673469386, 0.14319017822460586, -0.041049480612105775, 0.2518948468793803, -0.00023126864978584294, 0.0016844300985471641, 1, 1, 0.37545044559140245, 0.06381701522061084, 108.8000000000045, 1, 12.857893554862565, 0}},
     };
 
     // The tracker's mark through the stack (LesoStack::visionUpdate's last argument): it reaches the
@@ -785,7 +989,6 @@ namespace
             p.quarantine_s = 0.0;
             if (legacy) {
                 p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
-                p.b0_source = leso::LesoParams::B0Source::SizeMedian;
             }
             leso::LesoStack st(p);
             st.reset(100.0);
@@ -798,7 +1001,7 @@ namespace
                 const bool ok = st.visionUpdate(0.3, 0.1, size, fx, tCam, t, size, mark && k == 45);
                 if (k == 45 && stampLikeTheOneBefore)
                     r.refused = !ok;
-                const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), W, 20.0, v);
+                const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, v);
                 r.reinits = out.eta_tracker_reinits;
                 r.reanchors = out.eta_gate_reanchors;
                 r.eta.push_back(out.eta);
@@ -860,7 +1063,7 @@ namespace
                     if (k == 46 && mode == DropMode::TwoChannelRefused)
                         tCam = t - 2.0 / 30.0;
                     st.visionUpdate(0.3, 0.1, size, fx, tCam, t, size, k == 45);
-                    const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), W, 20.0, v);
+                    const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, v);
                     reinits = out.eta_tracker_reinits;
                     if (k >= 46 && k <= 61)
                         worst = std::max(worst, std::abs(out.eta * R / v - 1.0));
@@ -993,7 +1196,6 @@ namespace
     {
         auto p = leso_test::acceptanceParams<leso::LesoParams>();
         p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
-        p.b0_source = leso::LesoParams::B0Source::SizeMedian;
         leso::LesoStack st(p);
         size_t row = 0;
         leso_test::runEngagement(st, [&](int k, const leso::LesoOutput& o) {
@@ -1005,17 +1207,17 @@ namespace
                 char message[160];
                 const double want = LEGACY_PINNED[row].v[j];
                 if (std::isnan(want)) {
-                    std::snprintf(message, sizeof message, "legacy tick %d field %d: NaN as committed", k, j);
+                    std::snprintf(message, sizeof message, "legacy tick %d field %d: NaN as pinned", k, j);
                     check(std::isnan(v[j]), message);
                 } else {
-                    std::snprintf(message, sizeof message, "legacy tick %d field %d: as committed", k, j);
+                    std::snprintf(message, sizeof message, "legacy tick %d field %d: as pinned", k, j);
                     near(v[j], want, 1e-10, message);
                 }
             }
             ++row;
         });
         check(row == std::size(LEGACY_PINNED), "legacy: every pinned tick was reached");
-        std::printf("  [info] legacy configuration: %zu ticks x %d fields against the committed stack's values\n", row, leso_test::kLegacyFields);
+        std::printf("  [info] legacy configuration: %zu ticks x %d fields against the pinned values\n", row, leso_test::kLegacyFields);
     }
 }
 

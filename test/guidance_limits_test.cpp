@@ -81,6 +81,62 @@ int main()
     terminal_min = terminal_vision_range_minimum(terminal_min, 8, 120);
     require(terminal_min == 8);
     require(terminal_vision_range_minimum(terminal_min, 18, 160) == 8);
+    // The leso backend's anchor, where no width turns pixels into a range: the box must have grown by
+    // kTerminalBoxGrowth over the last second (a ratio of the target's own box)
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        double grown_min = terminal_vision_range_grown(1e9, 14.7, 45, nan);      // no box remembered a second ago
+        require(grown_min == 1e9);
+        require(terminal_vision_range_grown(grown_min, 14.7, 45, 0.0) == 1e9);   // a degenerate one anchors nothing
+        require(terminal_vision_range_grown(grown_min, 14.7, 0.0, 30.0) == 1e9);
+        // the false capture of 2026-12-21 (batch b2_alat, a18_r3): the scale-free range dipped to 14.7 m
+        // with the target 33 m away and the box grown 1.54x over the second: nothing anchored
+        require(terminal_vision_range_grown(grown_min, 14.7, 45.0, 45.0 / 1.54) == 1e9);
+        // a real pass (60 recorded ones read 1.98 and more at 15 m)
+        grown_min = terminal_vision_range_grown(grown_min, 14.0, 70.0, 70.0 / 1.98);
+        require(grown_min == 14.0);
+        grown_min = terminal_vision_range_grown(grown_min, 9.0, 120.0, 120.0 / 2.7);
+        require(grown_min == 9.0);
+        require(terminal_vision_range_grown(grown_min, 22.9, 110.0, 110.0 / 2.1) == 9.0);   // a running minimum
+        require(terminal_vision_range_grown(1e9, 12.0, 18.0, 10.0) == 12.0);        // exactly the factor anchors
+        require(terminal_vision_range_grown(1e9, 12.0, 17.99, 10.0) == 1e9);        // just under does not
+        require(terminal_vision_range_grown(1e9, 12.0, 36.0, 10.0) == 12.0);        // 3.6x: the tracker re-fit larger
+        require(kTerminalBoxGrowth == 1.8);
+        // the reopen's persistence: a run must last kReopenHoldS, an interrupted run starts over
+        {
+            double since = -1.0;
+            require(!reopen_persisted(true, 100.00, since) && since == 100.00);     // the first reopened tick
+            require(!reopen_persisted(true, 100.39, since) && since == 100.00);
+            require(reopen_persisted(true, 100.40, since));                          // a craft that flew through keeps opening
+            require(reopen_persisted(true, 101.20, since));
+            require(!reopen_persisted(false, 101.21, since) && since == -1.0);       // the range dipped back: no run
+            require(!reopen_persisted(true, 101.30, since) && since == 101.30);      // it starts over, not from 100.00
+            require(!reopen_persisted(true, 101.69, since));
+            require(reopen_persisted(true, 101.70, since));
+            since = 99.0;                                                            // a clock that went backwards restarts the run
+            require(!reopen_persisted(true, 98.5, since) && since == 98.5);
+            require(kReopenHoldS == 0.4);
+            bool rejected = false;
+            try {
+                reopen_persisted(true, std::numeric_limits<double>::quiet_NaN(), since);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected);
+        }
+        for (double invalid : {std::numeric_limits<double>::infinity(), nan}) {
+            for (int index = 0; index < 3; ++index) {
+                invalid_speed_rejected = false;
+                try {
+                    terminal_vision_range_grown(index == 0 ? invalid : 1e9, index == 1 ? invalid : 12,
+                                                index == 2 ? invalid : 20, 10);
+                } catch (const std::invalid_argument&) {
+                    invalid_speed_rejected = true;
+                }
+                require(invalid_speed_rejected);
+            }
+        }
+    }
     for (double invalid : {std::numeric_limits<double>::infinity(),
                            std::numeric_limits<double>::quiet_NaN()}) {
         for (int index = 0; index < 3; ++index) {
@@ -288,6 +344,67 @@ int main()
             image_speed_gain_px(bad == 0 ? 0.0 : (bad == 1 ? -1.0 : (bad == 2 ? std::numeric_limits<double>::quiet_NaN() : 1.0)),
                                  bad == 3 ? 0.0 : (bad == 4 ? std::numeric_limits<double>::infinity() : 100.0),
                                  bad == 5 ? 0.0 : 1.0);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected);
+    }
+
+    // The leso backend's scale-free range (2026-12-21): ownship closing speed / expansion, only
+    // with a positive finite expansion and a closing speed of at least the floor; the floor
+    // itself is included, vc_min 0 admits every positive speed.
+    {
+        auto r = scaleFreeRange(12.0, 0.4, 6.0);
+        require(r.measured && r.range == 30.0);
+        r = scaleFreeRange(6.0, 1.0, 6.0);
+        require(r.measured && r.range == 6.0);
+        r = scaleFreeRange(5.999, 1.0, 6.0);
+        require(!r.measured && r.range == 0.0);
+        r = scaleFreeRange(20.0, 0.0, 6.0);
+        require(!r.measured && r.range == 0.0);
+        r = scaleFreeRange(20.0, -0.5, 6.0);
+        require(!r.measured);
+        r = scaleFreeRange(std::numeric_limits<double>::quiet_NaN(), 0.4, 6.0);
+        require(!r.measured);
+        r = scaleFreeRange(std::numeric_limits<double>::infinity(), 0.4, 6.0);
+        require(!r.measured);
+        r = scaleFreeRange(20.0, std::numeric_limits<double>::quiet_NaN(), 6.0);
+        require(!r.measured);
+        r = scaleFreeRange(1e-300, 1e300, 6.0);
+        require(!r.measured || std::isfinite(r.range));        // never an inf range
+        r = scaleFreeRange(3.0, 0.5, 0.0);
+        require(r.measured && r.range == 6.0);
+        bool rejected = false;
+        try {
+            scaleFreeRange(12.0, 0.4, -1.0);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected);
+    }
+    // The terminal speed floor's law with the caller's notion of "observable" (the leso backend
+    // hands the scale-free range gate, the pixel wrapper the box width): same law as the wrapper.
+    {
+        require(terminal_speed_floor_cap_observable(20, 7, 12, true, 0, .15) == 12);
+        require(terminal_speed_floor_cap_observable(20, 7, 12, false, 0, .15) == 7);
+        require(terminal_speed_floor_cap_observable(20, 7, 12, true, .16, .15) == 7);
+        require(terminal_speed_floor_cap_observable(20, 15, 12, true, 0, .15) == 15);
+        require(terminal_speed_floor_cap_observable(20, 15, 12, true, 0, .15) == 15);
+        require(terminal_speed_floor_cap_observable(2, 1.5, 3, true, .02, .05) == 2);
+        require(terminal_speed_floor_cap_observable(20, 7, 0, true, 0, .15) == 7);
+        require(terminal_speed_floor_cap_observable(20, 7, 12, false, 50, .15) == 7);   // shut gate: the LOS rate is not read
+        for (double capped : {0.0, .5, 2.0, 7.0, 12.0, 15.0, 20.0})
+            require(terminal_speed_floor_cap_observable(20, capped, 12, true, 0, .15) == std::max(capped, 12.0));
+        bool rejected = false;
+        try {
+            terminal_speed_floor_cap_observable(20, 2, 12, true, std::numeric_limits<double>::quiet_NaN(), .15);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected);
+        rejected = false;
+        try {
+            terminal_speed_floor_cap_observable(20, 2, 12, true, 0, -.15);
         } catch (const std::invalid_argument&) {
             rejected = true;
         }

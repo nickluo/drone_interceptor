@@ -18,7 +18,7 @@
 // Throttled-log interval (ms) for the per-topic INFO_THROTTLE diagnostics.
 constexpr int THROTTLE_INTERVAL_MS = 100;
 // Values in the LESO debug array: the layout is the comment where the array is filled.
-constexpr size_t kLesoDebugValues = 86;
+constexpr size_t kLesoDebugValues = 90;
 
 // The launch messages print the accelerometer's body-axis acceleration: "nan" when none reached
 // the controller, else two decimals.
@@ -153,6 +153,12 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.att_ref_tc", 0.15);
     this->declare_parameter<double>("physics.max_tilt_terminal_deg", 45.0);
     this->declare_parameter<double>("controller.terminal_tilt_range", 15.0);
+    // The leso backend's two range-law settings (the third is controller.visual_speed_slope,
+    // applied to its scale-free range): the closing-speed ceiling while no range is in hand
+    // (the observer's launch quarantine), and the range inside which the terminal speed
+    // floor may engage, in place of the pixel threshold. Both 0 = off.
+    this->declare_parameter<double>("controller.quarantine_speed_ceiling", 18.0);
+    this->declare_parameter<double>("controller.terminal_speed_range", 34.0);
     this->declare_parameter<double>("controller.a_z_slew", 20.0);   // Fix C/E: |da_z/dt| limit (m/s^3)
     this->declare_parameter<bool>("controller.enable_fov_clamp", true);
     // Ground-launch boost (see AdvancedHybridController): a mission triggered on the ground
@@ -273,6 +279,9 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.vertical_brake_delay", 0.0);
     this->declare_parameter<double>("controller.terminal_arrival_margin", 0.0);
     this->declare_parameter<double>("controller.terminal_arrival_range", 0.0);
+    // Steep-shot climb floor: while the target is above and the sight line is at least this
+    // steep, the elevation channel may not command a descent (0 = off).
+    this->declare_parameter<double>("controller.vertical_floor_el_deg", 0.0);
     this->declare_parameter<double>("controller.arrival_axial_margin", 1.15);
     this->declare_parameter<double>("controller.arrival_axial_floor", 4.0);
     this->declare_parameter<double>("controller.capture_range", 2.0);
@@ -337,24 +346,18 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("leso.yaw_ff_gain", 1.0);    // scale on x2_az heading feedforward
     this->declare_parameter<double>("leso.yaw_ff_tau", 0.2);     // s, EMA on the yaw feedforward
     this->declare_parameter<double>("leso.yaw_ff_max", 3.0);     // rad/s, cap on the yaw feedforward (AirSim: gain 0)
-    // LESO LOS measurement source: RAW decoupled pixel angles (default) or the
-    // IMM-UKF's FILTERED relative-state bearing (atan2/asin of r_est — the
-    // same proven frame/pose/measurement chain the baseline guidance uses).
-    // The UKF's IMM likelihoods + 25 px^2 pixel model reject the deployed
-    // detector's 24.7 deg frame jitter that rails a fixed-gain observer; the
-    // LESO then extracts lambda_dot/d-hat (its actual APN value-add) from a
-    // clean bearing stream. AirSim profile sets true.
-    this->declare_parameter<bool>("leso.use_estimator_los", false);
+    // (leso.use_estimator_los - the observer fed the IMM-UKF's filtered bearing instead of the
+    // measured sight line - is gone since 2026-12-21. Over 285 recorded flights the two differed
+    // by 0.5 mrad (median), and inside 10 m the filtered one moved with the width prior: 15-80
+    // mrad for a prior a quarter of the target's width.)
     // Full-rate LESO diagnostics topic ("" disables).
     this->declare_parameter<std::string>("leso.debug_topic", "");
     // Optical expansion eta: "slope" = causal local slope of ln(box size) (EtaSlopeEstimator in
     // leso_guidance.h), "kalman" = the size Kalman filter (EtaFilter) used until 2026-11-30.
     this->declare_parameter<std::string>("leso.eta_estimator", "slope");
-    // The observer's input scale b0 ~ 1/R: "size_eta" = box width over estimation.w_guess,
-    // the newest width carried over the box latency with the measured expansion; "size_median" =
-    // the median-of-5 width (as before 2026-11-30, lags 12-49% inside 25 m); "eta" = eta over
-    // the ownship closing speed, no width prior (16-35% low when the target moves radially).
-    this->declare_parameter<std::string>("leso.b0_source", "size_eta");
+    // The scale-free range's robust smoother (LesoStack::updateRange): the window of the median
+    // of range + ownship closing displacement; 0 = the raw quotient closing speed / expansion.
+    this->declare_parameter<double>("leso.range_window_s", 0.6);
     this->declare_parameter<double>("leso.eta_window_min", 0.3);     // s, shortest fit window
     this->declare_parameter<double>("leso.eta_window_max", 1.5);     // s, longest fit window
     this->declare_parameter<double>("leso.eta_window_gain", 0.4);    // s, window = clamp(gain / eta, min, max)
@@ -371,7 +374,7 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // AirSim flight until 2026-11-25).
     this->declare_parameter<double>("leso.sft_eta_on", 0.55);  // 1/s
     this->declare_parameter<double>("leso.sft_a_brk", 4.0);    // m/s^2
-    this->declare_parameter<double>("leso.sft_bpx_on", 40.0);  // px range gate
+    this->declare_parameter<double>("leso.sft_range_on", 35.0); // m, scale-free range gate (0 = none)
     // Elevation PN as the vertical law (see LesoInput.vertical_pn).
     this->declare_parameter<bool>("leso.vertical_pn", true);
     // The elevation command's along-LOS part -a_el*sin(el) (see LesoInput.el_along_los).
@@ -589,6 +592,12 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     controller_->set_terminal_arrival(
         this->get_parameter("controller.terminal_arrival_margin").as_double(),
         this->get_parameter("controller.terminal_arrival_range").as_double());
+    {
+        const double floor_el = this->get_parameter("controller.vertical_floor_el_deg").as_double();
+        if (!std::isfinite(floor_el) || floor_el < 0.0 || floor_el > 90.0)
+            throw std::invalid_argument("controller.vertical_floor_el_deg must be finite in [0, 90] deg (sight-line elevation; 0 = off)");
+        controller_->set_vertical_floor_el_deg(floor_el);
+    }
     controller_->set_arrival_axial_cap(
         this->get_parameter("controller.arrival_axial_margin").as_double(),
         this->get_parameter("controller.arrival_axial_floor").as_double());
@@ -598,7 +607,18 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         double gain = this->get_parameter("controller.visual_speed_gain").as_double();
         if (!std::isfinite(slope) || slope < 0.0)
             throw std::invalid_argument("controller.visual_speed_slope must be finite and >= 0 ((m/s)/m; 0 = off)");
-        if (slope > 0.0) {
+        // The leso backend has no width: its image cap is the slope x its scale-free range (the
+        // controller applies it, set_scale_free_speed_laws), and the pixel form - the width
+        // prior's - is neither derived nor read.
+        if (this->get_parameter("guidance.backend").as_string() == "leso") {
+            if (gain > 0.0)
+                RCLCPP_WARN(this->get_logger(), "controller.visual_speed_gain %.6g px*m/s is not read on the leso "
+                            "backend: the pixel form scales with the target's width; controller.visual_speed_slope "
+                            "%.6g (m/s)/m is applied to the scale-free range", gain, slope);
+            gain = 0.0;
+            RCLCPP_INFO(this->get_logger(), "image speed cap on the leso backend: %.6g (m/s)/m x scale-free range"
+                        "%s over a %.6g m/s floor", slope, slope > 0.0 ? "" : " (off: slope 0)", floor);
+        } else if (slope > 0.0) {
             const double derived = image_speed_gain_px(slope, cam_fx_, w_guess_);
             if (gain > 0.0)
                 RCLCPP_WARN(this->get_logger(), "controller.visual_speed_gain %.6g px*m/s is ignored: "
@@ -707,12 +727,11 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         leso_el_term_max_ = this->get_parameter("leso.el_term_max").as_double();
         if (!std::isfinite(leso_el_term_max_) || leso_el_term_max_ < 0.0)
             throw std::invalid_argument("leso.el_term_max must be a finite vertical acceleration >= 0 (m/s^2)");
-        leso_use_est_los_ = this->get_parameter("leso.use_estimator_los").as_bool();
         leso_debug_topic_ = this->get_parameter("leso.debug_topic").as_string();
         p.sft_enable = this->get_parameter("leso.sft_enable").as_bool();
         p.sft_eta_on = this->get_parameter("leso.sft_eta_on").as_double();
         p.sft_a_brk = this->get_parameter("leso.sft_a_brk").as_double();
-        p.sft_bpx_on = this->get_parameter("leso.sft_bpx_on").as_double();
+        p.sft_range_on = this->get_parameter("leso.sft_range_on").as_double();
         leso_vertical_pn_ = this->get_parameter("leso.vertical_pn").as_bool();
         leso_el_along_los_ = this->get_parameter("leso.el_along_los").as_bool();
         leso_aim_drop_ = this->get_parameter("leso.aim_drop_m").as_double();
@@ -722,21 +741,13 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         p.apn_a_max = this->get_parameter("leso.apn_a_max").as_double();
         {
             const std::string eta_estimator = this->get_parameter("leso.eta_estimator").as_string();
-            const std::string b0_source = this->get_parameter("leso.b0_source").as_string();
             if (eta_estimator == "slope")
                 p.eta_estimator = leso::LesoParams::EtaEstimator::Slope;
             else if (eta_estimator == "kalman")
                 p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
             else
                 throw std::invalid_argument("leso.eta_estimator must be \"slope\" or \"kalman\"");
-            if (b0_source == "size_eta")
-                p.b0_source = leso::LesoParams::B0Source::SizeEta;
-            else if (b0_source == "size_median")
-                p.b0_source = leso::LesoParams::B0Source::SizeMedian;
-            else if (b0_source == "eta")
-                p.b0_source = leso::LesoParams::B0Source::Eta;
-            else
-                throw std::invalid_argument("leso.b0_source must be \"size_eta\", \"size_median\" or \"eta\"");
+            p.range_window_s = this->get_parameter("leso.range_window_s").as_double();
             p.eta_window_min = this->get_parameter("leso.eta_window_min").as_double();
             p.eta_window_max = this->get_parameter("leso.eta_window_max").as_double();
             p.eta_window_gain = this->get_parameter("leso.eta_window_gain").as_double();
@@ -753,37 +764,54 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
                     "leso.eta_window_* / eta_reject_sigma / eta_carry_max / eta_size_tau: window_min > 0, "
                     "window_min <= window_max, window_gain > 0, reject_sigma >= 0, carry_max > 0, size_tau >= 0, "
                     "all finite");
+            if (!std::isfinite(p.range_window_s) || p.range_window_s < 0.0)
+                throw std::invalid_argument("leso.range_window_s must be finite and >= 0 (s; 0 = the raw quotient)");
         }
         leso_params_ = p;
         leso_.setParams(p);
+        if (leso_backend_) {
+            // the leso backend's speed laws on its scale-free range (the guidance-state block of
+            // the control timer, LesoInput::range_valid)
+            const double launch_ceiling = this->get_parameter("controller.quarantine_speed_ceiling").as_double();
+            const double terminal_range = this->get_parameter("controller.terminal_speed_range").as_double();
+            if (!std::isfinite(launch_ceiling) || launch_ceiling < 0.0)
+                throw std::invalid_argument("controller.quarantine_speed_ceiling must be finite and >= 0 (m/s; 0 = none)");
+            if (!std::isfinite(terminal_range) || terminal_range < 0.0)
+                throw std::invalid_argument("controller.terminal_speed_range must be finite and >= 0 (m; 0 = floor never)");
+            controller_->set_scale_free_speed_laws(
+                this->get_parameter("controller.visual_speed_slope").as_double(), launch_ceiling, terminal_range);
+        }
         // Effective configuration, logged once: three separate times a batch was flown
         // with parameters that never reached the stack (declare_parameter defaults
         // overriding the struct, setParams() called before the assignments). This line
         // is the record of what actually ran.
         RCLCPP_INFO(this->get_logger(),
             "[LESO-CFG] wo=%.2f N=%.2f N_low=%.2f ldot=[%.2f,%.2f] tau=%.3f dead=%.4f alat=%.1f "
-            "apn=%.2f qrn=%.2f estLos=%d vertPn=%d aimDrop=%.3f sft=%d eta_on=%.2f a_brk=%.2f "
-            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d stand=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f zen2=%d elLos=%d "
-            "etaEst=%s b0Src=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f "
+            "apn=%.2f qrn=%.2f vertPn=%d aimDrop=%.3f sft=%d eta_on=%.2f a_brk=%.2f "
+            "sftR=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d stand=%d gyro=%d yawff=%.2f elTermMax=%.2f zen2=%d elLos=%d "
+            "etaEst=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f "
+            // the scale-free range (ownship closing speed / expansion; no width) and the speed laws read on it
+            "Rwin=%.2f launchV=%.1f termR=%.1f imgSlope=%.4f "
             // the controller values a profile that omits them runs at the declared (former)
             // defaults for: speed cap, bank taper, the standing start's climb bound, and the
             // ground launch's five quarantine settings (launch.*, 0 = the law as before)
             "cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f",
             p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
-            p.apn_kr, p.quarantine_s, (int)leso_use_est_los_,
+            p.apn_kr, p.quarantine_s,
             (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
-            p.sft_bpx_on, p.att_eta_on, p.atten_floor,
+            p.sft_range_on, p.att_eta_on, p.atten_floor,
             p.ground_launch_att_floor_az, p.ground_launch_atten_floor_az,
             (int)this->get_parameter("controller.ground_launch_pn").as_bool(), (int)standing_start_,
             (int)this->get_parameter("estimation.gyro_attitude_during_mission").as_bool(),
-            this->get_parameter("estimation.w_guess").as_double(),
-            (int)this->get_parameter("estimation.freeze_width").as_bool(), leso_yaw_ff_gain_,
+            leso_yaw_ff_gain_,
             leso_el_term_max_, (int)p.az_zenith_cos2, (int)leso_el_along_los_,
             p.eta_estimator == leso::LesoParams::EtaEstimator::Slope ? "slope" : "kalman",
-            p.b0_source == leso::LesoParams::B0Source::SizeEta ? "size_eta"
-                : p.b0_source == leso::LesoParams::B0Source::SizeMedian ? "size_median" : "eta",
             p.eta_window_min, p.eta_window_max, p.eta_window_gain, p.eta_reject_sigma, p.eta_carry_max,
             p.eta_size_tau,
+            p.range_window_s,
+            this->get_parameter("controller.quarantine_speed_ceiling").as_double(),
+            this->get_parameter("controller.terminal_speed_range").as_double(),
+            this->get_parameter("controller.visual_speed_slope").as_double(),
             this->get_parameter("controller.turn_radius_cap_factor").as_double(),
             this->get_parameter("controller.a_lat_bank_start_deg").as_double(),
             this->get_parameter("controller.a_lat_bank_end_deg").as_double(),
@@ -1509,40 +1537,54 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
 
     // Relative-state estimator: x[0:3] IS the relative position, x[3:6] the relative velocity.
     Eigen::Vector3d r_est = result.second.segment<3>(0);
-    // Aim point below the visual centre (leso.aim_drop_m): shifts the estimated
-    // relative vector in WORLD vertical only, so the bearing (exact) is re-targeted
-    // and every downstream consumer (LESO feed, cache, vertical law, gates) sees the
-    // scored point. Independent of the range-scale error k.
-    if (leso_backend_ && leso_aim_drop_ != 0.0) {
-        r_est(2) -= leso_aim_drop_;
-    }
+    // (The aim point below the visual centre, leso.aim_drop_m, is applied where the leso backend
+    // takes its bearing - on the measured sight line at the scale-free range, below. Until
+    // 2026-12-21 it was subtracted from this estimate, the width-scaled one, so its angle moved
+    // with the width prior: a quarter of it at 10 m for a prior four times the target.)
     const Eigen::Vector3d rel_vel_now = smooth_rel_vel(result.second.segment<3>(3), t_now);
     const Eigen::Vector3d v_est = rel_vel_now;   // relative velocity (no ownship vel available)
 
     double los_az_world = std::atan2(r_est(1), r_est(0));
     double los_el = std::asin(clamp(r_est(2) / std::max(r_est.norm(), 0.1), -1.0, 1.0));
+    if (!bbox_ok && leso_backend_ && leso_raw_valid_) {
+        // no box on this frame (leso backend): the measured sight line of the last one, carried on
+        // at its measured rates - not the estimator's dead-reckoned bearing, which is the
+        // width-scaled state's. Only the launch quarantine reads it: afterwards the guidance flies
+        // on the observer's own state, which carries itself through a dropout.
+        std::lock_guard<std::mutex> ll(leso_mtx_);
+        const double age = clamp(t_now - leso_raw_t_, 0.0, 1.0);
+        los_az_world = leso_raw_az_ + los_rate_ema_ * age;
+        los_el = leso_raw_el_ + los_el_rate_ema_ * age;
+    }
 
     if (bbox_ok) {
         // Use the same timestamp-matched camera pose as the UKF measurement.
         const Eigen::Vector3d los_nav = RelativeIMMUKFEstimator::pixel_to_los_nav(u, v, cam_fx_, cam_fy_, R_b2n, R_b2c_);
         los_az_world = std::atan2(los_nav(1), los_nav(0));
         los_el = std::asin(clamp(los_nav(2), -1.0, 1.0));
-        // LESO vision correction: RAW = the GYRO/GIMBAL-DECOUPLED world LOS at
-        // the exposure epoch (matched pose, ENU: az = atan2(y,x), el = +asin(z)
-        // matches leso:: basis). ESTIMATOR = the IMM-UKF's filtered r_est
-        // bearing (the proven measurement chain; set leso.use_estimator_los)
-        // — one-directional UKF -> LESO, keeps every frame/gimbal convention
-        // identical to the verified baseline.
+        // LESO vision correction: the GYRO/GIMBAL-DECOUPLED world LOS at the
+        // exposure epoch (matched pose, ENU: az = atan2(y,x), el = +asin(z)
+        // matches leso:: basis). The IMM-UKF's filtered bearing is no longer an
+        // option (leso.use_estimator_los is gone since 2026-12-21).
         if (leso_backend_) {
+            std::lock_guard<std::mutex> ll(leso_mtx_);
+            // The observer's measurement is the measured sight line (pixel + matched camera pose),
+            // aimed leso.aim_drop_m below the box centre: the bearing of a point that far under
+            // it, at the scale-free range. Nothing of the IMM-UKF's enters: its bearing equalled
+            // this one mid-course (0.5 mrad, median), and inside 10 m it moved with the width
+            // prior (15-80 mrad for one a quarter of the target's width).
             double lam_az_feed = los_az_world;
             double lam_el_feed = los_el;
-            if (leso_use_est_los_ && estimator_->initialized) {
-                const Eigen::Vector3d r_f = r_est;
-                const double rn = std::max(r_f.norm(), 0.5);
-                lam_az_feed = std::atan2(r_f(1), r_f(0));
-                lam_el_feed = std::asin(clamp(r_f(2) / rn, -1.0, 1.0));
+            if (leso_.rangeValid() && leso_aim_drop_ != 0.0) {
+                Eigen::Vector3d aimed = leso::losRAz(los_az_world, los_el) * leso_.rangeSf();
+                aimed(2) -= leso_aim_drop_;
+                lam_az_feed = std::atan2(aimed(1), aimed(0));
+                lam_el_feed = std::asin(clamp(aimed(2) / std::max(aimed.norm(), 0.1), -1.0, 1.0));
+            } else if (leso_aim_drop_ != 0.0 && !leso_aim_drop_warned_) {
+                leso_aim_drop_warned_ = true;
+                RCLCPP_WARN(this->get_logger(), "leso.aim_drop_m %.3f m is not applied yet: no scale-free range "
+                            "is formed (the observer aims at the box centre until one is)", leso_aim_drop_);
             }
-            std::lock_guard<std::mutex> ll(leso_mtx_);
             const double t_state = (last_leso_step_t_ > 0.0) ? last_leso_step_t_ : t_now;
             leso_.visionUpdate(lam_az_feed, lam_el_feed, s, cam_fx_, t_now, t_state, msg->bbox.size_y, leso_reinit_pending_);
             leso_reinit_pending_ = false;
@@ -1555,8 +1597,7 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
             leso_raw_valid_ = true;
 
             RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS,
-                "[LESO-M] azM=%+.4f elM=%+.4f s=%.1f estLos=%d", lam_az_feed, lam_el_feed, s,
-                (int)(leso_use_est_los_ && estimator_->initialized));
+                "[LESO-M] azM=%+.4f elM=%+.4f s=%.1f", lam_az_feed, lam_el_feed, s);
         }
     }
 
@@ -1569,7 +1610,10 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
     // algebraically, but derived from the observed bearing so it does not inherit v_est's
     // close-range noise nor blow up as 1/r. EMA over ~3 camera frames suppresses detector
     // jitter. Updated at the camera/detection rate; held between updates.
-    if (has_prev_los_) {
+    // (on the leso backend only frames with a box feed these: a frame without one carries the
+    // held sight line of the last, which is no measurement)
+    const bool measured_frame = !leso_backend_ || bbox_ok;
+    if (has_prev_los_ && measured_frame) {
         double daz = los_az_world - prev_los_az_world_;
         while (daz > M_PI) daz -= 2.0 * M_PI;
         while (daz < -M_PI) daz += 2.0 * M_PI;
@@ -1578,11 +1622,18 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
             const double raw_rate = daz / dlos_t;
             const double alpha_los = 0.25;
             los_rate_ema_ = (1.0 - alpha_los) * los_rate_ema_ + alpha_los * raw_rate;
+            // the elevation's rate with the same EMA: carries the measured sight line of the
+            // leso backend through a frame without a box and over the box latency
+            los_el_rate_ema_ = (1.0 - alpha_los) * los_el_rate_ema_ +
+                               alpha_los * ((los_el - prev_los_el_) / dlos_t);
         }
     }
-    prev_los_az_world_ = los_az_world;
-    prev_los_t_ = t_now;
-    has_prev_los_ = true;
+    if (measured_frame) {
+        prev_los_el_ = los_el;
+        prev_los_az_world_ = los_az_world;
+        prev_los_t_ = t_now;
+        has_prev_los_ = true;
+    }
 
     ControlCacheData cache;
     cache.valid = true;
@@ -1592,6 +1643,7 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
     cache.los_az_world = los_az_world;
     cache.los_el = los_el;
     cache.los_rate = los_rate_ema_;
+    cache.los_el_rate = los_el_rate_ema_;
     cache.source_time = t_now;
     cache.update_time = this->get_clock()->now().seconds();
     cache.bbox_size = bbox_ok ? s : 0.0;
@@ -1632,6 +1684,17 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
         estimator_->imm_ukf->P(0,0), estimator_->imm_ukf->P(3,3), estimator_->imm_ukf->P(6,6), estimator_->imm_ukf->P(9,9));
 }
 
+double InterceptorNodeRelativeIMMUKF::bbox_one_second_ago(double t_now) const
+{
+    for (int i = 0; i < bbox_history_n_; ++i) {
+        const int j = (bbox_history_head_ + kBboxHistory - 1 - i) % kBboxHistory;      // newest first
+        const double age = t_now - bbox_history_t_[j];
+        if (age >= 1.0)
+            return age <= 1.25 ? bbox_history_size_[j] : std::numeric_limits<double>::quiet_NaN();
+    }
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
 void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     if (!mission_state_.is_active() || !controller_) return;
 
@@ -1657,9 +1720,11 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             "Skipping stale control cache: age=%.3f s", now.seconds() - cache.update_time);
         return;
     }
-    if (cache.has_bbox) {
+    if (cache.has_bbox && !leso_backend_) {
         // The image and its matched pose share an old epoch; guide from the
-        // short-horizon relative prediction, not the delayed camera position.
+        // short-horizon relative prediction, not the delayed camera position. (The imm_ukf
+        // backend's: the leso backend's guidance state is built below, from the observer and the
+        // measured sight line.)
         const double delay = clamp(now.seconds() - cache.source_time, 0.0, .25);
         const double cos_el = std::cos(cache.los_el);
         Eigen::Vector3d measured_ray(cos_el * std::cos(cache.los_az_world),
@@ -1669,6 +1734,52 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         cache.los_az_world = std::atan2(measured_ray.y(), measured_ray.x());
         cache.los_el = std::asin(clamp(measured_ray.z() / std::max(measured_ray.norm(), .1), -1.0, 1.0));
     }
+
+    // The estimator's relative state for the log lines and the debug array (diagnostics only:
+    // the guidance reads what the block below makes of it).
+    const Eigen::Vector3d r_imm = cache.r_est, v_imm = cache.v_est;
+
+    // [guidance-state:begin]
+    // What the guidance reads of the target's relative state. The imm_ukf backend reads the
+    // estimator's: its relative position (advanced above) and velocity. The leso backend reads a
+    // SCALE-FREE one: the bearing is the observer's own state (its two channels, carried to now)
+    // once the observer is active, before that the measured sight line carried over the box
+    // latency at its measured rates; the range is LesoStack's scale-free range (ownship closing
+    // speed over the optical expansion: own closing speed x time-to-go), or leso::kRangeUnknown
+    // while none is formed; the closing speed that seeds the brake is the ownship one. Nothing of
+    // the IMM-UKF's - whose scale is the width prior estimation.w_guess - and no box size enters
+    // (the estimator keeps running: its log lines, the imm_ukf backend).
+    Eigen::Vector3d r_guid = r_imm;
+    Eigen::Vector3d v_guid = v_imm;
+    double range_guid = r_imm.norm();
+    double az_guid = cache.los_az_world, el_guid = cache.los_el;
+    double closing_guid = cache.valid ? -v_imm.dot(r_imm) / std::max(r_imm.norm(), 1e-3) : 0.0;
+    bool range_valid_guid = true;
+    int bearing_source = 0;                     // 0: the measured sight line; 1: the observer's state
+    if (leso_backend_) {
+        leso::LesoOutput lout;
+        {
+            std::lock_guard<std::mutex> ll(leso_mtx_);
+            lout = leso_dbg_;                    // the previous tick's observer output (at most 10 ms old)
+        }
+        range_valid_guid = lout.range_valid;
+        range_guid = lout.range_valid ? lout.range_sf : leso::kRangeUnknown;
+        if (lout.valid) {
+            az_guid = lout.lam_az;
+            el_guid = lout.lam_el;
+            bearing_source = 1;
+        } else if (cache.has_bbox) {
+            // the launch quarantine: the measured sight line of the last box (exposed `delay`
+            // ago), carried to now at its measured rates
+            const double delay = clamp(now.seconds() - cache.source_time, 0.0, 0.25);
+            az_guid = wrapAngle(cache.los_az_world + cache.los_rate * delay);
+            el_guid = cache.los_el + cache.los_el_rate * delay;
+        }
+        r_guid = range_guid * leso::losRAz(az_guid, el_guid);
+        v_guid.setZero();
+        closing_guid = std::max(lout.vc_own, 0.0);
+    }
+    // [guidance-state:end]
 
     Eigen::Matrix3d R_b2n;
     Eigen::Vector3d gyro = Eigen::Vector3d::Zero();
@@ -1716,22 +1827,21 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     const double roll = std::atan2(R_b2n(2, 1), R_b2n(2, 2));
     const double pitch = std::atan2(-R_b2n(2, 0), std::sqrt(R_b2n(2, 1) * R_b2n(2, 1) + R_b2n(2, 2) * R_b2n(2, 2)));
     const double yaw = std::atan2(R_b2n(1, 0), R_b2n(0, 0));
-    // Closing speed along LOS from relative quantities only (no ownship vel):
-    // v_closing = -d|r|/dt = -v_rel·r̂ (positive = approaching). Replaces odom v_fwd_body.
-    const double v_closing = cache.valid
-        ? -cache.v_est.dot(cache.r_est) / std::max(cache.r_est.norm(), 1e-3)
-        : 0.0;
     // Heading-frame projections use the boresight azimuth (the measured camera heading), not
     // the Euler yaw: identical at low pitch, valid at any pitch.
     const double measured_axial_speed = use_imu_axial_speed_
         ? own_vel_now.x() * std::cos(az_bore) + own_vel_now.y() * std::sin(az_bore)
-        : v_closing;
-    if (target_axial_feedforward_limit_ > 0 && cache.has_bbox && cache.bbox_size >= 80) {
+        : closing_guid;              // the estimator's closing speed on the imm_ukf backend, the ownship one on leso
+    // (the imm_ukf backend's: the leso backend flies the IMU's own speed - the estimate needs
+    // the relative velocity, whose axial part is the width-scaled state's: own + relative is
+    // (1 - k) x own + k x v_target under a prior off by k, and it is set to zero, not clipped,
+    // whenever that exceeds the limit)
+    if (!leso_backend_ && target_axial_feedforward_limit_ > 0 && cache.has_bbox && cache.bbox_size >= 80) {
         // IMU own velocity + UKF relative velocity estimates target motion.
         // Keep image braking a closing-speed reference, not an own-speed cap
         // below a moving target's speed. Bound/filter uncertain monocular scale.
-        const double relative_axial = cache.v_est.x() * std::cos(az_bore)
-            + cache.v_est.y() * std::sin(az_bore);
+        const double relative_axial = v_imm.x() * std::cos(az_bore)
+            + v_imm.y() * std::sin(az_bore);
         const double estimate = bounded_target_axial_speed(
             measured_axial_speed, relative_axial, target_axial_feedforward_limit_);
         if (last_target_axial_time_ > 0 && t_now > last_target_axial_time_) {
@@ -1743,7 +1853,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     const double axial_speed = measured_axial_speed - target_axial_feedforward_;
     // Bearing error relative to the boresight (was los_az_world - euler_yaw, degenerate at
     // pitch +-90): the quaternion attitude interface's heading-channel input.
-    const double los_az = wrapAngle(cache.los_az_world - az_bore);
+    const double los_az = wrapAngle(az_guid - az_bore);
     const double t_rel = (sim_start_time >= 0.0) ? t_now - sim_start_time : 0.0;
 
     // Measured body rates for the attitude-loop diagnostic log: the gyro directly (the former
@@ -1799,6 +1909,10 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             last_good_range_ = 1e9;
             min_range_seen_ = 1e9;
             min_vision_range_ = 1e9;
+            bbox_history_n_ = 0;
+            bbox_history_head_ = 0;
+            bbox_history_stamp_ = -1.0;
+            reopen_since_ = -1.0;
             last_bbox_time_ = 0.0;
             {
                 std::lock_guard<std::mutex> ol(odom_mtx_);
@@ -1828,7 +1942,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     const double capture_range = capture_range_;
     const bool overshot = std::abs(los_az) > (M_PI / 2.0);
     if (cache.valid) {
-        min_range_seen_ = std::min(min_range_seen_, cache.r_est.norm());
+        min_range_seen_ = std::min(min_range_seen_, range_guid);
         // Vision-only running min: anchors the fly-through (range_reopened) detector. The
         // estimator/radar cache range is INCONSISTENT with vision during a radar re-engage — radar
         // drives min_range_seen_ down as the interceptor closes, but vision at handover still
@@ -1838,16 +1952,35 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         if (cache.has_bbox) {
             // Startup monocular scale can dip below 15 m at an 80 m standoff.
             // A sufficiently large image must anchor a terminal pass first.
-            min_vision_range_ = terminal_vision_range_minimum(
-                min_vision_range_, cache.r_est.norm(), cache.bbox_size);
+            // The leso backend has no width to turn pixels into a range with, and its scale-free
+            // range dips below 15 m 30 m from the target when the tracker's box steps (the expansion
+            // spikes): there the witness is the box's own growth over the last second.
+            if (cache.update_time != bbox_history_stamp_) {
+                bbox_history_stamp_ = cache.update_time;
+                bbox_history_t_[bbox_history_head_] = now.seconds();
+                bbox_history_size_[bbox_history_head_] = cache.bbox_size;
+                bbox_history_head_ = (bbox_history_head_ + 1) % kBboxHistory;
+                bbox_history_n_ = std::min(bbox_history_n_ + 1, kBboxHistory);
+            }
+            min_vision_range_ = leso_backend_
+                ? (range_valid_guid
+                       ? terminal_vision_range_grown(min_vision_range_, range_guid, cache.bbox_size,
+                                                     bbox_one_second_ago(now.seconds()))
+                       : min_vision_range_)
+                : terminal_vision_range_minimum(
+                    min_vision_range_, range_guid, cache.bbox_size);
         }
     }
     // Reopen: range bottomed out and has since grown past it — the UAV flew through the target.
     // Robust under a noisy close-range estimate (high-noise scenario) where los_az never cleanly
     // flips past 90 deg. Keyed on min_vision_range_ (vision-confirmed) so it only arms after a real
     // vision close approach — immune to the radar-cache inconsistency during radar re-engage.
-    const bool range_reopened = has_frozen_cmd_ && min_vision_range_ < 15.0 &&
-        cache.valid && cache.r_est.norm() > min_vision_range_ + 8.0;
+    bool range_reopened = has_frozen_cmd_ && min_vision_range_ < 15.0 &&
+        cache.valid && range_guid > min_vision_range_ + 8.0;
+    // On the leso backend the range is the scale-free one, which jumps near a pass when the expansion
+    // stumbles: there the reopen must last kReopenHoldS before it counts (reopen_persisted).
+    if (leso_backend_)
+        range_reopened = reopen_persisted(range_reopened, now.seconds(), reopen_since_);
     // Capture is a terminal-phase concept: only arm it once a confirmed vision terminal pass has
     // begun this engagement (had_terminal_attempt_). This suppresses a spurious range_reopened
     // capture during radar re-engage right after a re-intercept, where the noisy post-dropout
@@ -1855,7 +1988,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     // re-approach). Legitimate captures (close approach / overshot / real fly-through) always
     // occur after vision engaged, so had_terminal_attempt_ is true for them.
     if (had_terminal_attempt_ && !captured_ && cache.valid &&
-        (cache.r_est.norm() < capture_range ||
+        (range_guid < capture_range ||
          (overshot && has_frozen_cmd_ && last_good_range_ < 12.0) ||
          range_reopened)) {
         captured_ = true;
@@ -1866,13 +1999,13 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         // (imu_callback) — the brake then always opposes the REAL ownship velocity.
         {
             std::lock_guard<std::mutex> ol(odom_mtx_);
-            const double v_seed = std::max(v_closing, 0.0);
+            const double v_seed = closing_guid;
             v_own_brake_ = Eigen::Vector3d(v_seed * std::cos(az_bore), v_seed * std::sin(az_bore), 0.0);
             brake_vel_seeded_ = true;
         }
         RCLCPP_INFO(this->get_logger(),
-            "CAPTURE: holding (brake-to-hold) to end of mission (r_est=%.1fm los_az=%.0fdeg v_seed=%.1f)",
-            cache.r_est.norm(), los_az * 180.0 / M_PI, std::max(v_closing, 0.0));
+            "CAPTURE: holding (brake-to-hold) to end of mission (range=%.1fm los_az=%.0fdeg v_seed=%.1f)",
+            range_guid, los_az * 180.0 / M_PI, closing_guid);
     }
     if (captured_) {
         // Brake-to-hold on the strapdown brake velocity (NOT the estimator v_closing — its
@@ -1994,7 +2127,6 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     leso_in.backend = leso_backend_;
     leso_in.pn_n = leso_params_.N;
     if (leso_backend_) {
-        const double L_nom = w_guess_;
         std::lock_guard<std::mutex> ll(leso_mtx_);
         if (leso_.initialized()) {
             const double dt_leso = clamp(
@@ -2007,7 +2139,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             const double vc_own = static_cast<double>(
                 own_vel_now.dot(leso::losRAz(leso_prev_az_, leso_prev_el_)));
             const leso::LesoOutput lout = leso_.step(
-                t_now, dt_leso, a_world_now, L_nom,
+                t_now, dt_leso, a_world_now,
                 this->get_parameter("controller.v_des").as_double(), vc_own);
             leso_prev_az_ = lout.lam_az;
             leso_prev_el_ = lout.lam_el;
@@ -2040,10 +2172,11 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
                 leso_in.a_el_max = leso_params_.a_lat_max;
                 RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS * 2,
                     "[LESO] az=%.3f el=%.3f x2=[%+.3f %+.3f] d=[%+.2f %+.2f] eta=%.2f b0=%.3f "
-                    "a=[%+.1f %+.1f] att=%.2f L_nom=%.2f sft=%d aR=%+.1f elZ=%+.1f aL=%+.1f",
+                    "a=[%+.1f %+.1f] att=%.2f R=%.1f%s sft=%d aR=%+.1f elZ=%+.1f aL=%+.1f",
                     lout.lam_az, lout.lam_el, lout.lam_az_dot, lout.lam_el_dot,
                     lout.d_az, lout.d_el, lout.eta, lout.b0, lout.a_az, lout.a_el,
-                    lout.att, L_nom, (int)lout.sft_active, lout.a_R_tau,
+                    lout.att, lout.range_sf, lout.range_valid ? "" : "(none)",
+                    (int)lout.sft_active, lout.a_R_tau,
                     lout.el_term_full,
                     // aL: the controller's along-LOS part of the elevation command
                     // (LesoInput::el_along_los), recorded here because the debug array is
@@ -2053,8 +2186,11 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         }
     }
 
-    const auto ctrl = controller_->compute_control(R_b2n, az_bore, los_az, cache.r_est, cache.v_est,
-                                                   cache.los_el, t_rel, axial_speed,
+    // the leso backend's scale-free flags (its relative vector is r_guid: measured sight line,
+    // scale-free range); on the imm_ukf backend both stay true and nothing below differs
+    leso_in.range_valid = range_valid_guid;
+    const auto ctrl = controller_->compute_control(R_b2n, az_bore, los_az, r_guid, v_guid,
+                                                   el_guid, t_rel, axial_speed,
                                                    cache.bbox_size, v_z, cache.target_speed,
                                                    cache.los_rate, cache.a_own, boresight_el_meas,
                                                    (radar_enable_ && radar_has_rel_ && !vision_delivering(now.seconds())),
@@ -2067,8 +2203,8 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
                 "[DBG] t=%.1f ax=%.2f ff=%.2f los_el=%.1f r_est=[%.1f %.1f %.1f] v_est=[%.1f %.1f %.1f] W=%.2f cap=%d",
                 t_rel, axial_speed, target_axial_feedforward_,
                 cache.los_el * 180.0 / M_PI,
-                cache.r_est(0), cache.r_est(1), cache.r_est(2),
-                cache.v_est(0), cache.v_est(1), cache.v_est(2),
+                r_imm(0), r_imm(1), r_imm(2),
+                v_imm(0), v_imm(1), v_imm(2),
                 cache.valid ? estimator_->imm_ukf->x(9) : -1.0, (int)captured_);
         }
     }
@@ -2157,7 +2293,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     // flight) rather than a raw guidance jump.
     if (cache.has_bbox) {
         last_bbox_time_ = cache.update_time;
-        last_good_range_ = cache.r_est.norm();
+        last_good_range_ = range_guid;
         frozen_thrust_ = cmd->collective_thrust;
         frozen_rate_x_ = cmd->bodyrates.x;
         frozen_rate_y_ = cmd->bodyrates.y;
@@ -2168,26 +2304,35 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         // Layout (index: quantity):
         //   0 t_now(IMU clock)  1 lam_az  2 lam_el  3 x2_az  4 x3_az  5 x2_el  6 x3_el
         //   7 x2_az_f(ctrl EMA) 8 x2_el_f  9 eta  10 eta_ema  11 b0  12 a_az  13 a_el
-        //  14 att  15 sft_active  16 a_R_tau  17 vc_own  18 L_nom (= estimation.w_guess, fixed)
+        //  14 att  15 sft_active  16 a_R_tau  17 vc_own  18 range_sf (m, the scale-free range;
+        //       until 2026-12-21 L_nom, the width prior)
         //  19 innov_az  20 innov_el  21 gs_az  22 gs_el  23 fed_az  24 fed_el  25 fed_t  26 fed_ok
         //  27 raw_az(pixel+pose)  28 raw_el  29 raw_t(bbox stamp)  30 raw_latency(arrival-stamp)
-        //  31..33 r_est xyz  34..36 v_est xyz  37..39 a_t xyz  40 W(x9)  41..43 own_vel xyz
+        //  31..33 r_guid xyz (the relative vector the controller was given: the estimator's on
+        //       the imm_ukf backend, the scale-free one on the leso backend)  34..36 v_est xyz
+        //       (estimator)  37..39 a_t xyz  40 W(x9)  41..43 own_vel xyz
         //  44..46 a_world xyz  47..49 gyro xyz(body)  50 cache.los_rate  51 has_bbox  52 bbox_size
-        //  53 R_est_norm  54 cache.los_az_world  55 cache.los_el  56 az_bore  57 los_az_err
+        //  53 the range the guidance read (|r_guid|)  54, 55 the bearing it was given (az, el)
+        //       56 az_bore  57 los_az_err
         //  58 boresight_el(NaN=none)  59 roll  60 pitch  61 yaw  62 own v_z  63 axial_speed  64 t_rel
         //  65 cmd thrust  66..68 cmd body rates (post EMA, as published)
         //  69 a_fwd (axial command after caps/jerk)  70 v_des_eff  71 tilt_fwd_raw (before FOV/window clamps)
         //  72 tilt_fwd (final attitude reference)  73 for_excess (target below the gimbal-window keep zone)
         //  74 eta_meas (slope fit at the newest frame)  75 eta_legacy (the size Kalman filter, still running)
-        //  76 b0_eta (eta / ownship closing speed)  77 b0_median (median-of-5 width / w_guess)
+        //  76 range_raw (m, the last quotient closing speed / expansion)  77 t_go (s, 1 / eta)
         //  78 eta_window (s; 0 = no fit yet)  79 eta_fit_sigma (rms residual, ln size)  80 eta_fit_n
         //  81 eta_fit_age (now - newest frame's stamp)  82 eta_slope_raw (1/s; the slope of ln size
         //  as the tracker's filtered size has it, before its size filter is undone)
         //  83 eta_gate_frames  84 eta_gate_reanchors (frames the gate kept out of the fits, box level
         //  steps it removed; both since the last reset)  85 eta_tracker_reinits (boxes the tracker
         //  marked as re-initialised whose settling time was skipped, since the last reset)
-        //  -> kLesoDebugValues (86) values (74 until 2026-11-30, 85 until 2026-12-02); the count is
-        //  checked where it is published
+        //  86 range_valid (a scale-free range is in hand: formed outside the launch quarantine)
+        //       87 range_measured (this tick rests on a fresh fit; else carried on at the
+        //       ownship closing speed)  88 the bearing's source on the leso backend (1: the
+        //       observer's state, 0: the measured sight line)  89 the expansion fit exists
+        //       (1 / 0); NaN until the observer has an output
+        //  -> kLesoDebugValues (90) values (74 until 2026-11-30, 85 until 2026-12-02, 86 until
+        //       2026-12-21); the count is checked where it is published
         auto d = std::make_unique<std_msgs::msg::Float64MultiArray>();
         d->data.reserve(kLesoDebugValues);
         const auto put = [&d](double v) { d->data.push_back(v); };
@@ -2197,7 +2342,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             put(leso_dbg_.lam_el_dot); put(leso_dbg_.d_el); put(leso_dbg_.x2_az_f); put(leso_dbg_.x2_el_f);
             put(leso_dbg_.eta); put(leso_dbg_.eta_ema); put(leso_dbg_.b0); put(leso_dbg_.a_az); put(leso_dbg_.a_el);
             put(leso_dbg_.att); put(leso_dbg_.sft_active ? 1.0 : 0.0); put(leso_dbg_.a_R_tau); put(leso_dbg_.vc_own);
-            put(w_guess_);
+            put(leso_dbg_.range_sf);
             put(leso_dbg_.innov_az); put(leso_dbg_.innov_el); put(leso_dbg_.gs_az); put(leso_dbg_.gs_el);
             put(leso_dbg_.fed_az); put(leso_dbg_.fed_el); put(leso_dbg_.fed_t); put(leso_dbg_.fed_ok ? 1.0 : 0.0);
         } else {
@@ -2211,19 +2356,22 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         }
         {
             std::lock_guard<std::mutex> elock(estimator_mtx_);
+            // 31..33: the relative vector the guidance was given (the estimator's on the imm_ukf
+            // backend, the scale-free one on the leso backend); 34..40: the estimator's velocity
+            // and acceleration states and its width (its own, both backends)
+            for (int i = 0; i < 3; ++i) put(r_guid(i));
             if (estimator_ && estimator_->initialized) {
                 const Eigen::VectorXd xs = estimator_->imm_ukf->x;
-                for (int i = 0; i < 9; ++i) put(xs(i));
-                put(xs(9));
+                for (int i = 3; i < 10; ++i) put(xs(i));
             } else {
-                for (int i = 0; i < 10; ++i) put(std::numeric_limits<double>::quiet_NaN());
+                for (int i = 3; i < 10; ++i) put(std::numeric_limits<double>::quiet_NaN());
             }
         }
         for (int i = 0; i < 3; ++i) put(own_vel_now(i));
         for (int i = 0; i < 3; ++i) put(a_world_now(i));
         for (int i = 0; i < 3; ++i) put(gyro(i));
-        put(cache.los_rate); put(cache.has_bbox ? 1.0 : 0.0); put(cache.bbox_size); put(cache.r_est.norm());
-        put(cache.los_az_world); put(cache.los_el); put(az_bore); put(los_az);
+        put(cache.los_rate); put(cache.has_bbox ? 1.0 : 0.0); put(cache.bbox_size); put(range_guid);
+        put(az_guid); put(el_guid); put(az_bore); put(los_az);
         put(boresight_el_meas);
         put(roll); put(pitch); put(yaw); put(v_z); put(axial_speed); put(t_rel);
         put(cmd->collective_thrust); put(cmd->bodyrates.x); put(cmd->bodyrates.y); put(cmd->bodyrates.z);
@@ -2236,7 +2384,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             // the counts are counts; the values are NaN until the observer has an output, like 1..26
             const double nan = std::numeric_limits<double>::quiet_NaN();
             put(leso_dbg_.valid ? leso_dbg_.eta_meas : nan); put(leso_dbg_.valid ? leso_dbg_.eta_legacy : nan);
-            put(leso_dbg_.valid ? leso_dbg_.b0_eta : nan); put(leso_dbg_.valid ? leso_dbg_.b0_median : nan);
+            put(leso_dbg_.valid ? leso_dbg_.range_raw : nan); put(leso_dbg_.valid ? leso_dbg_.t_go : nan);
             put(leso_dbg_.valid ? leso_dbg_.eta_window : nan); put(leso_dbg_.valid ? leso_dbg_.eta_fit_sigma : nan);
             put(static_cast<double>(leso_dbg_.eta_fit_n));
             put(leso_dbg_.valid ? leso_dbg_.eta_fit_age : nan);
@@ -2244,6 +2392,10 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             put(static_cast<double>(leso_dbg_.eta_gate_frames));
             put(static_cast<double>(leso_dbg_.eta_gate_reanchors));
             put(static_cast<double>(leso_dbg_.eta_tracker_reinits));
+            put(leso_dbg_.valid ? (leso_dbg_.range_valid ? 1.0 : 0.0) : nan);
+            put(leso_dbg_.valid ? (leso_dbg_.range_measured ? 1.0 : 0.0) : nan);
+            put(leso_dbg_.valid ? static_cast<double>(bearing_source) : nan);
+            put(leso_dbg_.valid ? (leso_dbg_.eta_fit_n > 0 ? 1.0 : 0.0) : nan);
         }
         // The recorder names the values by position (d0, d1, ...): a block added or doubled here
         // without kLesoDebugValues following shifts every later one (it happened on 2026-12-01).
@@ -2258,7 +2410,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
 
     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS,
         "ctrl rel=[%.2f %.2f %.2f] vel=[%.2f %.2f %.2f] cmd=[%.2f %.2f %.2f %.2f] pitch=%.2f los_el=%.2f own_axial=%.2f own_vz=%.2f bbox=%.1f target_axial_ff=%.2f",
-        cache.r_est(0), cache.r_est(1), cache.r_est(2), cache.v_est(0), cache.v_est(1), cache.v_est(2),
+        r_imm(0), r_imm(1), r_imm(2), v_imm(0), v_imm(1), v_imm(2),
         ctrl[0], ctrl[1], ctrl[2], ctrl[3], pitch, cache.los_el,
         measured_axial_speed, v_z, cache.bbox_size, target_axial_feedforward_);
 
@@ -2380,6 +2532,7 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         has_prev_attitude_ = false;
         has_prev_los_ = false;
         los_rate_ema_ = 0.0;
+        los_el_rate_ema_ = 0.0;
         prev_los_t_ = -1.0;
         has_frozen_cmd_ = false;
         target_axial_feedforward_ = 0.0;
@@ -2389,6 +2542,10 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         captured_ = false;
         min_range_seen_ = 1e9;
         min_vision_range_ = 1e9;
+        bbox_history_n_ = 0;
+        bbox_history_head_ = 0;
+        bbox_history_stamp_ = -1.0;
+        reopen_since_ = -1.0;
         reintercept_count_ = 0;
         width_reanchor_samples_.clear();
         width_reanchor_count_ = 0;

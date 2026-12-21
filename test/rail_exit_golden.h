@@ -2,8 +2,15 @@
 // source it was built with (the committed table: the source before the held-only boost
 // refactor, commit 948629b, through a copy of this harness adapted to that source's API; its
 // held path and observer stack are bit-identical to 0a37aaa, where the held and observer
-// tables were first recorded). Do not edit by hand; do not build the test with
-// -march=native, -mfma or -ffast-math (FMA contraction changes the hash).
+// tables were first recorded). kLesoStack was re-recorded on 2026-12-21 for the width-free
+// stack (b0 from the scale-free range, the expansion estimator fed in the launch
+// quarantine, nothing measured in it), built with the package's flags (-O3 -DNDEBUG), and
+// again that afternoon for the azimuth clamp's order (the kinematic factor now sits
+// inside the clamp: rounding on every tick, a_lat_max x att instead of a_lat_max x
+// cos(el) x att where the channel saturates);
+// kAirborne and kHeldBoost are the 948629b tables unchanged. Do not edit by hand;
+// do not build the test with -march=native, -mfma or -ffast-math (FMA contraction
+// changes the hash).
 //   kAirborne : an engagement with no boost armed (an airborne handover)
 //   kHeldBoost: the held boost with no accelerometer reading (its speed fallback ends it)
 //   kLesoStack: the observer stack, no ground launch
@@ -59,20 +66,20 @@ namespace rail_exit_golden
             {0x1.b1f87db2d5623p+3, 0x1.6154b99615229p+1, -0x1.6fb2a8296484ep+0, 0x1.c4c17248e0ep-7, -0x1.0fc8b09c122bap+3, 0x1.8p+3, -0x1.1e2c662e91b5dp-1, 0x1.294611c4ad3d6p-5, 0x0p+0, 0x1.d02e670e17c6ep+1, 0x0p+0, 0x0p+0}
         }};
     static const Golden kLesoStack = {
-        "kLesoStack", 0xd544ef036d99c84bULL, 5400, 12, 12,
+        "kLesoStack", 0x48e477f1c1cdb4f3ULL, 5400, 12, 12,
         {0, 60, 120, 180, 240, 260, 280, 300, 330, 360, 420, 449},
         {
-            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
-            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
-            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
-            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
-            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
-            {0x1p+0, 0x1.e6f3fedbd8c1bp-3, -0x1.86d1736268985p-4, 0x1.3333333333333p-3, 0x1.8d526cc00f28dp+0, 0x1.32b08069c35e6p-1, 0x1.056bf3b35a7a8p-5, -0x1.1a0af6e99c3b9p-7, 0x0p+0, 0x0p+0, 0x1.0bfcc3b073dfdp-5, 0x0p+0},
-            {0x1p+0, 0x1.746c510ffe4edp-1, -0x1.4d6625adc985fp-1, 0x1.3333333333333p-3, 0x1.914356e019ee6p+0, 0x1.2f6c1433af5dfp-1, 0x1.91d758eaa4c74p-4, -0x1.e0571b77e2c04p-5, 0x0p+0, 0x0p+0, 0x1.1fd82ca5ede25p-5, 0x0p+0},
-            {0x1p+0, 0x1.e3c5b031783f4p+0, -0x1.724adca7a8f42p+0, 0x1.39b789dfe4ecap-2, 0x1.952b5b9ab00d2p+0, 0x1.2d2f1fa24c978p-1, 0x1.ed1d9e4460c1ep-4, -0x1.f740f4c8f076ep-5, 0x1.547920a955969p-2, 0x1.78beea0ecf59fp-4, 0x1.3b84b60c8f442p-5, 0x1.4ab37a8d9075dp-2},
-            {0x1p+0, 0x1.2fde4c25aab19p+0, -0x1.94b4475fff2cep+0, 0x1.01186793363f7p-1, 0x1.96c55caace889p+0, 0x1.2a50a4760e941p-1, 0x1.4fe22a1bcce65p-5, -0x1.36f6cf32943bbp-5, 0x1.6c1f3a0bf5975p-2, 0x1.a8396c2d3459p-3, 0x1.63263370389bfp-5, 0x1.644585ae1e25cp-2},
-            {0x1p+0, -0x1.a2de4e947645fp+1, -0x1.8ef696c0dfefbp+0, 0x1.395c57a209d14p-1, 0x1.90d5c00224092p+0, 0x1.2862fa8bb8be6p-1, -0x1.73266c783b6e6p-4, -0x1.da0006311187ep-6, 0x1.60809c8f1c184p-2, 0x1.164e85371a9bdp-2, 0x1.828f3b38b521bp-5, 0x1.59f4e6b8eb8e6p-2},
-            {0x1p+0, 0x1.a4d50876af839p+0, -0x1.ab8298f10394dp+0, 0x1.6a07079eb5ed1p-1, 0x1.8fb0784ecf2ebp+0, 0x1.211902c04cf39p-1, 0x1.140bc63c7d569p-5, -0x1.8dc311be6133p-6, 0x1.6ba4c2482bbf8p-2, 0x1.4f8fccbab7e9bp-2, 0x1.df7b6a0499444p-5, 0x1.659fb9d8ab5dep-2},
-            {0x1p+0, 0x1.20fcbffad08e1p+2, -0x1.a21c067305759p+0, 0x1.7394a0a03d363p-1, 0x1.96654191ac0bap+0, 0x1.1f597b8b496dap-1, 0x1.6c233e3ccdc41p-4, -0x1.6a6353d517ebap-6, 0x1.68e1a6d809724p-2, 0x1.5accf934fcb83p-2, 0x1.04b3027da27dfp-4, 0x1.5eb23ace6e5dbp-2}
+            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x1.91eb851eb851fp+0, 0x1.4cccccccccccdp-1, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
+            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x1.9369a681aef03p+0, 0x1.478f10044f5c7p-1, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
+            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x1.8cfec2146f49ap+0, 0x1.3f0d19f2c9852p-1, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
+            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x1.97a1bceba534bp+0, 0x1.3bd42dbb4af5cp-1, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
+            {0x0p+0, 0x0p+0, 0x0p+0, 0x1p+0, 0x1.8e42dbdd476bep+0, 0x1.335237a9c51e8p-1, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0, 0x0p+0},
+            {0x1p+0, 0x1.8a64201122c3p-2, -0x1.0cb2f1ff5d31dp-3, 0x1.0380a2efea953p-2, 0x1.8d4d57f0fd4b9p+0, 0x1.32bc98368637dp-1, 0x1.f4c1b43e7ec4fp-6, -0x1.cae7e78d66e5ap-8, 0x1.77d30bd39c2f8p-2, 0x1.f25d591db954cp-5, 0x1.e53ce5046adf3p-6, 0x1.6105512aa49a2p-2},
+            {0x1p+0, 0x1.f4a8a7b220e76p+0, -0x1.a960fd9cd6ec2p+0, 0x1.b07d997cfdf36p-2, 0x1.9136d3c422914p+0, 0x1.2f8b1a6019a66p-1, 0x1.7eb8489e3ad6dp-4, -0x1.b110a339eec6dp-5, 0x1.6d984566132afp-2, 0x1.481b4b29a33c8p-3, 0x1.e9954fe9787ap-6, 0x1.5de101ccbe7a7p-2},
+            {0x1p+0, 0x1.918ae7aad6bddp+1, -0x1.19328ecd407a6p+1, 0x1.11e12526ad049p-1, 0x1.951f5f6aa6beap+0, 0x1.2d4fb05d4b381p-1, 0x1.d3a8f65a349d2p-4, -0x1.b2a008c533d85p-5, 0x1.66fc577f4e85ep-2, 0x1.cfb766791ea15p-3, 0x1.f08335375fb84p-6, 0x1.5ca8a8f3b9035p-2},
+            {0x1p+0, 0x1.4ba3fb589c29cp+0, -0x1.7e7ee7144e35ap+0, 0x1.44b7f62fbe7ffp-1, 0x1.96bac286e1376p+0, 0x1.2a7589be536ccp-1, 0x1.20f9e79e235b7p-5, -0x1.cded3fe3352a6p-6, 0x1.6e06a1026f5b7p-2, 0x1.23ab3fbfb2f0ep-2, 0x1.cc7fe265d57bp-6, 0x1.661fd31fd21a2p-2},
+            {0x1p+0, -0x1.eeb6cb3ee0972p+1, -0x1.088cddc852576p+0, 0x1.5fb8bb56e74ecp-1, 0x1.90cc7c847e2c5p+0, 0x1.289052833b286p-1, -0x1.87b8d30f4699dp-4, -0x1.16139cfe57898p-6, 0x1.616c712d04429p-2, 0x1.436feb754c5cap-2, 0x1.b71a9734f0661p-6, 0x1.5ad9fad0f3a1ep-2},
+            {0x1p+0, 0x1.d8434230074ap+0, -0x1.f10c4f4d0b21ap-1, 0x1.7586329a7865ap-1, 0x1.8fb6ebf8e06f4p+0, 0x1.21407a21f9cafp-1, 0x1.2cf2aecffeabcp-5, -0x1.be08bd3153b58p-7, 0x1.6ba61aaaceda5p-2, 0x1.5d1659a6abc2dp-2, 0x1.7d1b2fd1689dep-6, 0x1.659fb9d8ab6ecp-2},
+            {0x1p+0, 0x1.4202d2d5fc757p+2, -0x1.ea943c0fbc1c1p-1, 0x1.79fb8f59a402p-1, 0x1.968275b0a2075p+0, 0x1.1f931497f7f03p-1, 0x1.90b2bc27d1d76p-4, -0x1.a0617880acd1fp-7, 0x1.68e4123f4356p-2, 0x1.6255211e2a5cbp-2, 0x1.7191fd70ec1e7p-6, 0x1.5eb23ace6d4acp-2}
         }};
 }

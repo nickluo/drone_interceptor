@@ -128,6 +128,16 @@ struct LesoInput {
     // ground-launch form of the legacy law uses it, so the lateral gain does not step at the
     // quarantine's end.
     double pn_n = 0.0;
+    // The leso backend's relative vector (`r_est`): its direction is the measured line of
+    // sight and its magnitude is the scale-free range - the ownship closing speed over the
+    // optical expansion, own closing speed x time-to-go; no target width, no estimator state.
+    // range_valid: a scale-free range is in hand (first measured outside the observer's launch
+    //   quarantine; the node then hands it as the magnitude). False: none is - the node hands
+    //   leso::kRangeUnknown along the sight line, and the flag, not that magnitude, is what
+    //   the laws read. While it is false the launch-phase speed law applies: no turn-radius
+    //   cap, no terminal floor, the quarantine speed ceiling instead (2026-12-21). On the leso
+    //   backend no pixel threshold gates anything geometric; true always on the imm_ukf backend.
+    bool   range_valid = true;
 };
 
 class AdvancedHybridController {
@@ -173,6 +183,15 @@ public:
     double vertical_brake_delay_ = 0.0;
     double visual_speed_gain_ = 0.0;
     double visual_speed_floor_ = 0.0;
+    // The leso backend's form of the image-speed cap (m/s per metre of the scale-free range):
+    // max(floor, slope * range), the cap visual_speed_gain_ / bbox expresses in pixels with a
+    // width prior. 0 = off. controller.quarantine_speed_ceiling (m/s) closes the speed demand while
+    // no range is in hand (the observer's launch quarantine); 0 = the cruise ceiling v_des
+    // alone. controller.terminal_speed_range (m): the range inside which the terminal speed floor
+    // may engage on the leso backend, in place of the pixel threshold; 0 = the floor never engages.
+    double visual_speed_slope_ = 0.0;
+    double quarantine_speed_ceiling_ = 0.0;
+    double terminal_speed_range_ = 34.0;
     double terminal_speed_floor_ = 0.0;
     double terminal_speed_bbox_threshold_ = 120.0;
     double terminal_speed_los_rate_threshold_ = 0.05;
@@ -202,6 +221,16 @@ public:
     // removed BY arrival. margin <= 0 (default) disables — pure profile tracking as before.
     double terminal_arrival_margin_ = 0.0;
     double terminal_arrival_range_  = 0.0;
+    // Steep-shot climb floor (degrees of sight-line elevation; 0 = off): while the target is
+    // above and the sight line is at least this steep, the elevation channel may not command a
+    // descent. The elevation PN follows the sight line's rate - near a target orbiting almost
+    // overhead (a hand-held launch at a balloon 21 m out and 50 m up, 2026-12-21) the rate
+    // swings to -1 rad/s while the craft is 10-30 m below, and the channel rails to -a_lat_max
+    // of "stop climbing" for half the mid-course: the climb decays 13 -> 9.6 m/s and the craft
+    // arrives 2-3 m low. On the standard scenarios the descent-while-below commands sit below
+    // this elevation for 93 % of their ticks (they are -0.7..-3.4 m/s^2 corrections) - the
+    // floor does not touch them.
+    double vertical_floor_el_deg_ = 0.0;
     // Vertical-reachability axial cap, the second of the two arrival laws (compute_control section
     // A): inside terminal_arrival_range_, cap the closing speed at
     // arrival_axial_margin_ * max(|v_z_realized|, 2) * r_xy / |dz|, but not below arrival_axial_floor_.
@@ -631,6 +660,12 @@ public:
         terminal_arrival_margin_ = margin;
         terminal_arrival_range_  = range;
     }
+    void set_vertical_floor_el_deg(double degrees)
+    {
+        if (!std::isfinite(degrees) || degrees < 0.0 || degrees > 90.0)
+            throw std::invalid_argument("vertical floor elevation must be finite in [0, 90] deg");
+        vertical_floor_el_deg_ = degrees;
+    }
     // Vertical-reachability axial cap of the arrival laws: `margin` scales the realized climb rate
     // in the cap (0 switches the cap off), `floor` is the closing speed it never goes below.
     void set_arrival_axial_cap(double margin, double floor) {
@@ -681,6 +716,19 @@ public:
         terminal_speed_floor_ = floor;
         terminal_speed_bbox_threshold_ = bbox_threshold;
         terminal_speed_los_rate_threshold_ = los_rate_threshold;
+    }
+    // The leso backend's three range-law settings (see the members): the image-speed cap per
+    // metre of the scale-free range, the quarantine speed ceiling and the terminal floor's range
+    // gate. Each finite and nonnegative.
+    void set_scale_free_speed_laws(double visual_speed_slope, double quarantine_speed_ceiling,
+                                   double terminal_speed_range) {
+        if (!std::isfinite(visual_speed_slope) || visual_speed_slope < 0 ||
+            !std::isfinite(quarantine_speed_ceiling) || quarantine_speed_ceiling < 0 ||
+            !std::isfinite(terminal_speed_range) || terminal_speed_range < 0)
+            throw std::invalid_argument("invalid scale-free speed law parameters");
+        visual_speed_slope_ = visual_speed_slope;
+        quarantine_speed_ceiling_ = quarantine_speed_ceiling;
+        terminal_speed_range_ = terminal_speed_range;
     }
     // Turn-radius cap factor: clamped to [0.3, 1.0] (1.0 = physics limit; <1 brakes sooner). The cap is
     // the maneuverability-based speed reducer (see compute_control). Out-of-range is WARNed at the
@@ -775,11 +823,26 @@ public:
                                       std::max(std::sin(a_lat_bank_end_) - std::sin(a_lat_bank_start_), 1e-6),
                                       0.0, 1.0);
         const double r_norm = r_est.norm();
+        // What the relative vector is. The leso backend hands a SCALE-FREE one: direction = the
+        // measured line of sight, magnitude = the ownship closing speed over the optical
+        // expansion (own closing speed x time-to-go) - no target width, no estimator state, no
+        // pixel gate with a geometric meaning (LesoInput::range_valid). range_known: a
+        // scale-free range is in hand and the range-keyed laws may read the magnitude; r_gate is
+        // what they compare against - infinite while none is, so every one of them is inert, as
+        // for a target far beyond it. The quarantine law's target-acceleration reconstruction
+        // needs a range too: without one its range term is left out (the sentinel there would
+        // poison its memory for the whole flight).
+        // The imm_ukf backend's r_est is the estimator's: scale_free false, range_known true,
+        // r_gate = r_norm, and every expression below is the former one.
+        const bool scale_free = leso.backend;
+        const bool range_known = !scale_free || leso.range_valid;
+        const double r_gate = range_known ? r_norm : std::numeric_limits<double>::infinity();
         // Axial-only range EMA (radar smoothness): r_norm carries +-~4 m of 10 Hz radar noise; fed
         // 1:1 into the turn-radius cap (sqrt(g*tan*r)) it swings v_des_eff and brakes every cycle.
         // Smooth it ONLY for the axial chain (cap + terminal decel). Lag is conservative on closing.
+        // While the range is unknown (leso backend) nothing is smoothed: the next known tick seeds it.
         double r_norm_axial = r_norm;
-        if (r_norm_smooth_tc_ > 1e-6) {
+        if (range_known && r_norm_smooth_tc_ > 1e-6) {
             if (has_rn_ema_ && t > last_rn_ema_t_ && (t - last_rn_ema_t_) < 1.0) {
                 const double dt_rn = t - last_rn_ema_t_;
                 const double a_rn = clamp(dt_rn / r_norm_smooth_tc_, 0.0, 1.0);
@@ -789,6 +852,8 @@ public:
                 r_norm_ema_ = r_norm;
                 has_rn_ema_ = true;
             }
+        } else if (!range_known) {
+            has_rn_ema_ = false;
         }
         last_rn_ema_t_ = t;
 
@@ -871,8 +936,8 @@ public:
         const bool launch_pn = from_rest_pn;
         const double vc_h = launch_pn ? std::max(0.0, v_own_world.head<2>().dot(e_los_xy)) : 0.0;
         double N_eff = N;
-        if (r_norm > 15.0) {
-            N_eff = N - (N - 2.0) * clamp((r_norm - 15.0) / 35.0, 0.0, 1.0);
+        if (r_gate > 15.0) {
+            N_eff = N - (N - 2.0) * clamp((r_gate - 15.0) / 35.0, 0.0, 1.0);
         }
         // Speed-scheduled PN: use v_des (OPEN-LOOP) for the v in a_lat = N*v*lambda_dot, NOT the
         // measured v_closing. v_closing is under-observable along-LOS until the estimator anchors
@@ -888,7 +953,7 @@ public:
         // Close-range lateral attenuation (Fix D/F): gently scale a_lat_mag toward
         // lateral_decay_floor_ over [terminal_brake_range, lat_decay_start_] to damp the
         // close-approach PN weave. NOT a hard zero — the floor keeps PN lead for turning targets.
-        const double lat_f = clamp((r_norm - terminal_brake_range_) /
+        const double lat_f = clamp((r_gate - terminal_brake_range_) /
                                    std::max(lat_decay_start_ - terminal_brake_range_, 1.0), 0.0, 1.0);
         a_lat_mag *= lateral_decay_floor_ + (1.0 - lateral_decay_floor_) * lat_f;
         a_lat_mag *= att_lat * att_bank;
@@ -925,12 +990,14 @@ public:
         prev_los_rate_ = rate_for_law;
         prev_lr_t_ = t;
         has_prev_lr_ = true;
-        const double a_t_perp_geom = r_norm * ydot_ema_ + 2.0 * rate_for_law * v_fwd_body + aown_perp_ema_;
+        // the range x d(LOS rate)/dt term needs a range: the scale-free one when there is one
+        // (leso backend), none while there is not (r_gate then also keeps the gate shut)
+        const double a_t_perp_geom = (range_known ? r_norm : 0.0) * ydot_ema_ + 2.0 * rate_for_law * v_fwd_body + aown_perp_ema_;
         {
             const double a_atp = clamp(last_los_dt_ / atp_tc_, 0.0, 1.0);
             atp_ema_ += a_atp * (a_t_perp_geom - atp_ema_);
         }
-        if (K_apn_max_range_ <= 0.0 || r_norm < K_apn_max_range_) {
+        if (K_apn_max_range_ <= 0.0 || r_gate < K_apn_max_range_) {
             if (std::abs(a_t_perp_geom) > K_apn_min_at_) {
                 a_lat_world += K_apn_ * att_lat * att_bank * a_t_perp_geom * e_perp_xy;
             }
@@ -952,7 +1019,9 @@ public:
             last_bbox_size_ = bbox_size;
             last_bbox_t_ = t;
         }
-        if (dither_amp_ > 0.0 && r_norm > dither_min_range_ && !radar_owns_guidance &&
+        // (leso backend: off - the dither gives the IMM-UKF's monocular scale a parallax
+        // baseline, and that scale is no longer read; it also keeps box pixels out of the command)
+        if (dither_amp_ > 0.0 && !scale_free && r_norm > dither_min_range_ && !radar_owns_guidance &&
             !dither_suppressed_by_bbox && !radar_close_range) {
             const double a_dither = dither_amp_ * att_bank * std::sin(2.0 * M_PI * dither_freq_ * t);
             a_lat_world += a_dither * e_perp_xy;
@@ -969,17 +1038,41 @@ public:
         // valid turn-radius domain — past 90 deg of bank the "turn radius" concept has already
         // conceded all maneuverability anyway.
         const double tilt_for_cap_valid = std::min(tilt_for_cap, 89.0 * M_PI / 180.0);
-        v_des_eff = std::min(v_des_eff, turn_radius_cap_factor_ * std::sqrt(g * std::tan(tilt_for_cap_valid) * r_norm_axial));
-        // The raw image cue can brake before an overestimated monocular range catches up.
-        if (visual_speed_gain_ > 0 && bbox_size > 0)
-            v_des_eff = std::min(v_des_eff,
-                std::max(visual_speed_floor_, visual_speed_gain_ / bbox_size));
+        if (range_known) {
+            v_des_eff = std::min(v_des_eff, turn_radius_cap_factor_ * std::sqrt(g * std::tan(tilt_for_cap_valid) * r_norm_axial));
+        } else if (quarantine_speed_ceiling_ > 0.0) {
+            // The leso backend's launch phase (the observer's quarantine, or a range not yet
+            // formed): the box's growth does not follow the launch acceleration there, so
+            // nothing is measured and the caps wait for a range. Meanwhile the closing speed is
+            // held at the launch speed ceiling: about what the caps allow at the range the
+            // standard scenarios start at, never faster toward a target of unknown distance.
+            v_des_eff = std::min(v_des_eff, quarantine_speed_ceiling_);
+        }
+        if (!scale_free) {
+            // The raw image cue can brake before an overestimated monocular range catches up.
+            if (visual_speed_gain_ > 0 && bbox_size > 0)
+                v_des_eff = std::min(v_des_eff,
+                    std::max(visual_speed_floor_, visual_speed_gain_ / bbox_size));
+        } else if (range_known && visual_speed_slope_ > 0.0) {
+            // the same cap per metre of range, on the scale-free range: slope x R (the pixel
+            // form is the width prior's: gain = slope x focal x width)
+            v_des_eff = std::min(v_des_eff, std::max(visual_speed_floor_, visual_speed_slope_ * r_norm));
+        }
         // Once the target is large and the measured LOS is stable, preserve a useful terminal
         // closing speed. This is driven by current observations and is therefore shared by
         // stationary and moving-target missions. A large LOS rate keeps the maneuverability cap.
-        v_des_eff = terminal_speed_floor_cap(v_des, v_des_eff, terminal_speed_floor_,
-                                             bbox_size, terminal_speed_bbox_threshold_,
-                                             los_rate, terminal_speed_los_rate_threshold_);
+        if (scale_free) {
+            // leso backend: "large" is the scale-free range inside controller.terminal_speed_range
+            // (a pixel threshold moves with the target's width)
+            v_des_eff = terminal_speed_floor_cap_observable(
+                v_des, v_des_eff, terminal_speed_floor_,
+                range_known && terminal_speed_range_ > 0.0 && r_norm <= terminal_speed_range_,
+                los_rate, terminal_speed_los_rate_threshold_);
+        } else {
+            v_des_eff = terminal_speed_floor_cap(v_des, v_des_eff, terminal_speed_floor_,
+                                                 bbox_size, terminal_speed_bbox_threshold_,
+                                                 los_rate, terminal_speed_los_rate_threshold_);
+        }
         // Vertical-reachability axial cap — the dual of the terminal arrival law in section (B).
         // The arrival law DEMANDS the climb that nulls dz by arrival, but when the realized
         // vertical rate cannot follow (thrust shared with 14-17 m/s of axial drag leaves
@@ -990,7 +1083,7 @@ public:
         // maneuvering closure (target lateral motion), dies out as dz -> 0, and never engages
         // outside the envelope (launch dash, mid-course) or when the height error is small.
         if (arrival_axial_margin_ > 0.0 && terminal_arrival_margin_ > 0.0 && terminal_arrival_range_ > 0.0 &&
-            r_norm < terminal_arrival_range_ && std::abs(r_est(2)) > 0.5) {
+            r_gate < terminal_arrival_range_ && std::abs(r_est(2)) > 0.5) {
             const double r_xy_arr = r_est.head<2>().norm();
             if (r_xy_arr > 0.5) {
                 // margin 1.15 with the envelope at 35 m: the early engagement manages the
@@ -1008,8 +1101,13 @@ public:
         // lead. Scene-adaptive 3-level floor: turning target (|atp_ema| large) -> 0.88 (don't blast
         // through a circle); laterally-moving target (v_perp > 1) -> 0.82; static/slow -> 0.8.
         // Braking (v_closing above the floor) passes through unchanged.
-        const double v_perp = std::abs(r_norm * los_rate);
-        const double v_floor_frac = (std::abs(atp_ema_) > 0.5) ? 0.88 : ((v_perp > 1.0) ? 0.82 : 0.8);
+        // The leso backend's launch quarantine (the observer not yet active) runs at the
+        // turning-target level: that is what the reconstruction selects in every recorded dash
+        // with a range in hand (0.883 on 100 % of the ticks of 26 flights), and without one
+        // its range x d(LOS rate)/dt term is missing.
+        const bool launch_floor = scale_free && !leso.active;
+        const double v_perp = range_known ? std::abs(r_norm * los_rate) : 0.0;
+        const double v_floor_frac = (launch_floor || std::abs(atp_ema_) > 0.5) ? 0.88 : ((v_perp > 1.0) ? 0.82 : 0.8);
         const double v_fwd_for_afwd = std::max(v_fwd_body, v_floor_frac * v_des_eff);
         // Axial deadband: coast (a_fwd=0) within ±axial_deadband_ of v_des_eff. Kills the pitch
         // oscillation from radar v_closing noise (±1 m/s) during blind flight — the interceptor
@@ -1060,7 +1158,8 @@ public:
         } else {
             v_z_desired = clamp(dz_target * K_dz_dn_, -v_descent_, 0.0);
         }
-        if (visual_speed_gain_ > 0 && bbox_size > 0) {
+        if (scale_free ? (range_known && visual_speed_slope_ > 0.0)
+                       : (visual_speed_gain_ > 0 && bbox_size > 0)) {
             // Axial image braking must also slow the climb, or the vehicle reaches the
             // target altitude early and passes above it while still closing horizontally.
             // KEY (2026-11-20): anchor the ratio to the MEASURED ownship closing
@@ -1145,7 +1244,7 @@ public:
         // here and by a_z_limit downstream. Gated on measured closure, and on the range window
         // where the monocular estimate is reliable.
         if (terminal_arrival_margin_ > 0.0 && terminal_arrival_range_ > 0.0 &&
-            r_norm < terminal_arrival_range_ && v_fwd_body > 1.0) {
+            r_gate < terminal_arrival_range_ && v_fwd_body > 1.0) {
             const double v_z_arrival = terminal_arrival_vertical_speed(
                 dz_target, r_norm, v_fwd_body, terminal_arrival_margin_);
             if (dz_target > 0.0)
@@ -1181,13 +1280,23 @@ public:
         // frame, vision stale) the command RAMPS TO 0 at the same rate - a single dropped frame
         // moves it a_z_slew_ * 33 ms / cos(el) - so the along-LOS part does not step off while
         // a_z is held by its slew over that tick (adversarial review, 2026-12-16).
-        double a_el_used = leso.a_el;
+        // The steep-shot climb floor (see the member): while the target is above and the sight
+        // line is steep enough, the elevation channel's descent commands are clamped to zero -
+        // the vertical law keeps whatever climb it has instead of following the sight line's
+        // rate down. Applied to the channel's command before the rate limit, so the vertical
+        // and the along-LOS halves still move together below.
+        double a_el_channel = leso.a_el;
+        if (vertical_pn && vertical_floor_el_deg_ > 0.0 && a_el_channel < 0.0 &&
+            dz_target > 0.0 && leso.lam_el >= vertical_floor_el_deg_ * M_PI / 180.0) {
+            a_el_channel = 0.0;
+        }
+        double a_el_used = a_el_channel;
         if (leso.el_along_los) {
             if (vertical_pn) {
                 el_cos_ = std::max(std::cos(leso.lam_el), 0.5);
                 el_sin_last_ = std::sin(leso.lam_el);
             }
-            const double a_el_target = vertical_pn ? leso.a_el : 0.0;
+            const double a_el_target = vertical_pn ? a_el_channel : 0.0;
             a_el_used = a_el_target;
             if (has_last_a_el_ && t > last_a_el_t_) {
                 const double dt_el = t - last_a_el_t_;
@@ -1222,7 +1331,7 @@ public:
         // ramped in inside the terminal band only (at co-altitude el->0 its
         // vertical part ->0; unblended mid-course use would double-count the
         // climb objective against the cascaded altitude track above).
-        if (leso.active && terminal_tilt_range_ > 1e-3 && r_norm < terminal_tilt_range_) {
+        if (leso.active && terminal_tilt_range_ > 1e-3 && r_gate < terminal_tilt_range_) {
             const double el_ramp = clamp((terminal_tilt_range_ - r_norm) / terminal_tilt_range_, 0.0, 1.0);
             a_z = clamp(a_z + el_ramp * clamp(leso.a_el * std::cos(los_el),
                                               -leso.el_term_max, leso.el_term_max),
@@ -1299,7 +1408,7 @@ public:
         // azimuth; valid beyond 90 deg (cap > 90 lets the thrust axis pass horizontal for
         // missile-mode dives). Terminal range relaxes the cap (the old max_tilt_terminal roll
         // relaxation).
-        const double tilt_cap = (r_norm < terminal_tilt_range_) ? max_tilt_terminal_rad_ : max_tilt_rad;
+        const double tilt_cap = (r_gate < terminal_tilt_range_) ? max_tilt_terminal_rad_ : max_tilt_rad;
         const double a_h_mag = a_h_world.norm();
         // Horizontal acceleration after the azimuth-budget clamp below: when that clamp has
         // replaced d's horizontal part, the tilt cap below takes the capped direction from here.
@@ -1420,7 +1529,7 @@ public:
                 a_z = std::max(a_z, 8.0 * clamp((el_err - edge) /
                                                 std::max(fov_keep - edge, 1e-3), 0.0, 1.0));
             }
-        } else if (enable_fov_clamp_ && !target_behind && r_norm < 15.0) {
+        } else if (enable_fov_clamp_ && !target_behind && r_gate < 15.0) {
             const double fov_hard = fov_half_v_;
             // tf_hi (nose-down): kept conservative (fov_hard - los_el - mount_pitch). The
             // geometrically correct form (mount_pitch + fov_hard - los_el) allows large nose-down

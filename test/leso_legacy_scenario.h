@@ -64,7 +64,7 @@ void runEngagement(Stack& st, OnTick onTick)
             vc = std::nan("");
         if (k == 710)
             vc = std::numeric_limits<double>::infinity();
-        const auto out = st.step(t, 0.01, aWorld, W, 20.0, vc);
+        const auto out = st.step(t, 0.01, aWorld, 20.0, vc);
         if (out.valid)
             onTick(k, out);
         t += 0.01;
