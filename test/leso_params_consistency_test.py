@@ -36,9 +36,9 @@ HARNESS_PROFILE = ROOT / "config" / "harness_params.yaml"
 HARNESS_RUNNER = ROOT / "prototype" / "run_scenario.sh"
 HARNESS_SIM = ROOT / "prototype" / "ros2_sim_node.py"
 FAKE_BBOX_PUBLISHER = ROOT / "test" / "fake_bbox_publisher.py"
-# Profile entries with a consumer outside the node (the ROS harness reads drag_coeff; the two
-# bbox ones are retained entries) - not node parameters.
-NOT_NODE_PARAMETERS = {"physics.drag_coeff", "perception.bbox_pos_std_dev", "perception.bbox_size_std_dev"}
+# Profile entries the check below does not require the node to declare: the ROS harness reads
+# drag_coeff; bbox_pos_std_dev is a retained entry.
+NOT_NODE_PARAMETERS = {"physics.drag_coeff", "perception.bbox_pos_std_dev"}
 
 # type may nest angle brackets (std::vector<double>)
 DECLARE = re.compile(r'declare_parameter<((?:[^<>]|<[^<>]*>)*)>\s*\(\s*"([^"]+)"\s*,\s*(.*?)\)\s*;')
@@ -265,9 +265,9 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         decl = declared()
         doc = yaml.safe_load(YAML.read_text())
         params = doc["interceptor_node_relative_imm_ukf"]["ros__parameters"]
-        # Documented consumers outside the node: the ROS2 sim harness reads drag_coeff,
-        # bbox_*_std_dev are retained profile entries.
-        harness_only = {"physics.drag_coeff", "perception.bbox_pos_std_dev", "perception.bbox_size_std_dev"}
+        # Documented consumers outside the node: the ROS2 sim harness reads drag_coeff;
+        # bbox_pos_std_dev is a retained entry.
+        harness_only = {"physics.drag_coeff", "perception.bbox_pos_std_dev"}
         unknown = sorted(k for k in flatten(params) if k not in decl and k not in harness_only)
         self.assertEqual(unknown, [], f"yaml keys the node never declares (silently ignored): {unknown}")
 
@@ -603,7 +603,7 @@ class LesoParamsConsistencyTest(unittest.TestCase):
     # (2026-12-07, the user's values): the mission must still write the simulator's own value for
     # each, so that the real one never reaches a simulator flight. (estimation.w_guess is the
     # IMM-UKF's range scale: the mission writes it for imm_ukf flights alone; the leso backend
-    # reads no width, test_the_leso_backend_reads_no_width.)
+    # reads no width, test_the_stack_has_no_width.)
     REAL_MACHINE_ONLY = {
         "estimation.w_guess": "the target's effective visual width, the IMM-UKF's range scale: the AirSim balloon's there, the real target's here",
         "leso.aim_drop_m": "where the hit point sits below the box centre: 0.20 for the balloon the simulator scores "
@@ -1130,6 +1130,34 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         layout = NODE_CPP.read_text()
         self.assertIn(f"-> kLesoDebugValues ({count.group(1)}) values", layout)
         self.assertIn(f"  {int(count.group(1)) - 1} ", layout, "the layout comment must describe the last value")
+
+    def test_the_closing_speed_basis_belongs_to_this_mission(self):
+        """The ownship closing speed handed to the observer is the own velocity on the sight line
+        of the previous control tick (the two-pass basis). A mission's first step has no previous
+        tick: it takes the guidance bearing of that tick, never the members an earlier mission of
+        the same process left in leso_prev_az_ / leso_prev_el_ (the node stays alive between
+        missions on the vehicle; each simulator flight is a new process, so no flight shows it -
+        and the members' initial (0, 0) is the world x-axis, not the target). The step's own time
+        stamp, reset with the stack, is what tells the first step."""
+        timer = strip_comments(self.function_text("control_timer_callback"))
+        self.assertRegex(timer, r"const bool first_leso_step = !\(last_leso_step_t_ > 0\.0\);")
+        self.assertRegex(timer, r"const double basis_az = first_leso_step \? az_guid : leso_prev_az_;")
+        self.assertRegex(timer, r"const double basis_el = first_leso_step \? el_guid : leso_prev_el_;")
+        self.assertRegex(timer, r"own_vel_now\.dot\(leso::losRAz\(basis_az, basis_el\)\)")
+        for member in ("leso_prev_az_", "leso_prev_el_"):
+            uses = [line.strip() for line in timer.splitlines() if member in line]
+            self.assertEqual(len(uses), 2, f"{member}: one guarded read and one write per step")
+            self.assertTrue(all(u.startswith(("const double basis_", member + " = lout.")) for u in uses),
+                             f"{member}: read only through the first-step guard: {uses}")
+        # the flag is taken before the step stamps the tick, and the members are written in their pair
+        self.assertLess(timer.index("const bool first_leso_step ="), timer.index("last_leso_step_t_ = t_now;"))
+        self.assertRegex(timer, r"leso_prev_az_ = lout\.lam_az;\s*leso_prev_el_ = lout\.lam_el;")
+        # the stamp that marks the first step and the previous output the first step's bearing
+        # could otherwise fall back on are both cleared with the stack at the mission start, and
+        # the step alone writes the stamp
+        launch = strip_comments(self.function_text("mission_launch_callback"))
+        self.assertRegex(launch, r"leso_\.reset\([^;]*;\s*last_leso_step_t_ = -1\.0;\s*leso_dbg_ = leso::LesoOutput\(\);")
+        self.assertEqual(timer.count("last_leso_step_t_ = "), 1, "the step alone stamps the tick")
 
 
 

@@ -1,19 +1,19 @@
 #pragma once
 
 // LESO guidance backend — gyro-decoupled LOS filter + per-channel 3rd-order
-// multi-rate LESO + eta (1/t_go) filter for high-dynamic-target interception.
+// multi-rate LESO + eta (1/t_go) estimator for high-dynamic-target interception.
 //
-// Pure-Python mirror of record: prototype/leso_core.py (verified closed-loop in
-// prototype/sim_test_leso.py — 45/45 hits incl. 8 m/s orbits, 177 dB parasitic
-// rotation suppression). The mirror covers the observer, the eta filter and the
-// channel law; its non-SFT axial chain (k_pursuit on a width-scaled vc_est) is
-// prototype-only - the C++ stack has neither, its axial chain is the controller's.
-// Design decisions and their verification: doc/leso_dev_plan.md section 4
-// (a log: later entries supersede earlier ones). Highlights:
-//   - ZOH held-innovation correction (NOT leso.md's one-shot batch gains —
-//     those are 2.76x/3.29x too hot and discretely unstable past wo~25 at
-//     30 Hz vision), and NEVER extrapolate the held measurement by x2 (that
-//     feeds beta2*age ~ +48/s positive feedback into the x2 row — rails x2).
+// The Python prototype (prototype/leso_core.py, closed-loop in
+// prototype/sim_test_leso.py) is the 2026-11 design, not a mirror of this stack:
+// it still scales the observer's input by a width prior (b0 = s/L_nom), filters
+// eta with a Kalman filter and flies its own axial chain. The requirement, the
+// principles and the scheme: doc/leso.md. The implementation, the parameters and
+// the dated record of the decisions (later entries supersede earlier ones):
+// doc/leso_dev_plan.md, section 0 and the log behind it. Highlights:
+//   - Pole-matched ONE-SHOT correction per frame, applied at the measurement
+//     epoch and re-propagated to now (NOT the proposal's batch gains — 2.76x/
+//     3.29x too hot and discretely unstable past wo~25 at 30 Hz vision; nor the
+//     ZOH held-innovation form, which carried a staircase bias into d-hat).
 //   - ENU z-up basis {e_R, e_az, e_el}, right-handed (e_az x e_el = e_R);
 //     leso.md's NED basis pasted verbatim mirrors the elevation channel.
 //   - No estimator state and no target width enters the stack (since
@@ -43,13 +43,13 @@
 //     quarantine enters it, whatever the caller steps) until the quarantine
 //     is over - by then the fit has 2 s of history, and the smoother's
 //     ring starts clean.
-//   - eta filter predicts eta += eta^2*dt (exact for constant-V closing; a CV
-//     predict under-estimates eta 30-50% mid-course and starves the N*eta
-//     lead — the single biggest endgame fix in the prototype sweeps).
-//   - Guards: |lam_dot|-scheduled N, eta gain cap, eta-keyed close attenuation,
-//     x2 deadband, cos^2(el) zenith guard on the az channel, d-hat feedforward
-//     gated on b0 and clamped in ACCELERATION units (default OFF — net-negative
-//     in sweeps), stale-vision authority taper, d_max = 15 rad/s^2.
+//   - eta is carried from the fit's newest frame to now with d eta/dt = eta^2
+//     + u eta (exact for constant-V closing; it covers the box latency); the
+//     legacy size Kalman filter below predicts eta += eta^2*dt the same way.
+//   - Guards: |lam_dot|-scheduled N, eta-keyed authority ramp and close
+//     attenuation, x2 deadband, the az channel's kinematic cos(el) inside the
+//     a_lat_max clamp (cos^2(el) only by the declared default), d-hat feedforward
+//     gated on b0 (default OFF), stale-vision taper, d_max = 15 rad/s^2.
 
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
@@ -88,10 +88,10 @@ inline Eigen::Vector3d losEEl(double az, double el) {
 
 // ---------------------------------------------------------------------------
 // Per-channel multi-rate 3rd-order LESO. State [x1, x2, x3] =
-// [lambda, lambda_dot, d]. IMU-rate PURE predict + POLE-MATCHED ONE-SHOT
-// correction per vision frame (see the correction comment in visionUpdate —
-// this form replaces both leso.md's Euler batch gains and a ZOH held-
-// innovation variant, which carried a staircase bias into d-hat).
+// [lambda, lambda_dot, d]. PURE predict on the measured ownship acceleration
+// (one step per control tick of the node) + POLE-MATCHED ONE-SHOT correction
+// per vision frame, at the measurement epoch (see the comment in visionUpdate:
+// it replaces the proposal's Euler batch gains and a ZOH held-innovation variant).
 // ---------------------------------------------------------------------------
 struct LesoChannelConfig {
     double wo = kDefaultWo;          // observer bandwidth [rad/s]
@@ -493,7 +493,7 @@ private:
 // stretches. Below 0.5 1/s the expansion reaches the commands through the far-range
 // authority ramp only - att = 0.15 + 0.85 eta_ema / att_eta_on (0.5) over a 0.5 s EMA, which
 // scales both lateral commands: at a true 0.2 an estimate of 0 gives 0.3 of the authority
-// the truth gives, one of 0.4 1.7 times - and through the width carried for b0.
+// the truth gives, one of 0.4 1.7 times - and through b0 = 1 / R_sf and the range-keyed gates.
 // A box that changes level (a tracker re-initialising to its detector's box) must not
 // pass for expansion. The tracker re-initialises its box early in every second engagement
 // (on 138 recordings, from the tracker's log: 78 times 2.6-4.5 s after the mission start,
@@ -504,9 +504,9 @@ private:
 // of them) after it - and with it the authority. Two things deal with it:
 //   - the tracker marks the first box it publishes after re-initialising (Detection2D id
 //     "reanchored"; the simulator tracker and drone_tracker's target_observation.h alike).
-//     The node passes the mark to LesoStack::visionUpdate, which hands it to the estimator
-//     with the first frame its channels accept. Far out - with a fit to carry, and the box
-//     growing less than settle_growth over settle_time: beyond about 53 m at 20 m/s - the
+//     The node passes the mark to LesoStack::visionUpdate, which hands it to the estimator with
+//     the first frame fed to it (the marked one in the quarantine, else the first the channels
+//     accept). Far out - with a fit to carry, and the box growing less than settle_growth over settle_time: beyond about 53 m at 20 m/s - the
 //     frames of the settling time are skipped from the marked one on: the last fit is
 //     carried, and the fit restarts on the settled frames alone (a new stretch; its first
 //     fit waits for seven frames, so that the robust pass can reject a bad frame - until it
@@ -838,8 +838,8 @@ public:
                 flagged_.fill(false);
         }
 
-        // The width held for b0: the newest frame's, with the size filter undone; a gated
-        // frame does not replace it.
+        // The newest ungated width with the size filter undone, and its stamp (widthAt; read by
+        // the tests only - until 2026-12-21 this carry set b0). A gated frame does not replace it.
         if (!flagged_[at]) {
             double e0 = 0.0, level = 1.0;
             if (has_fit_)
@@ -963,9 +963,9 @@ public:
         return std::min(e0 / (1.0 - e0 * dt), cfg_.eta_max);
     }
 
-    // The box width at time t: the newest ungated width - with the tracker's size filter undone
-    // - grown on with the expansion, s(t) = s / (1 - eta dt) (exact for a constant closing
-    // speed), by at most 1 / (1 - width_carry_cap).
+    // The box width at time t (test-only): the newest ungated width - with the tracker's size
+    // filter undone - grown on with the expansion, s(t) = s / (1 - eta dt) (exact for a constant
+    // closing speed), by at most 1 / (1 - width_carry_cap).
     double widthAt(double t, double u = 0.0) const
     {
         if (!hasFrames())
@@ -1029,7 +1029,7 @@ private:
     // the curvature of ln(S) being d eta / dt = eta^2 + u eta, the model the estimate is
     // carried with; a first-order result in tau * eta (with the exact local slope of the filter
     // it reads 4 % high at eta 2, 18 % at eta 4, 43 % at eta 6). The root of
-    // K e^2 - (K - u) e + K s = 0 that tends to s as tau -> 0; with b = max(K - u, 2 sqrt(K s))
+    // e^2 - (K - u) e + K s = 0 that tends to s as tau -> 0; with b = max(K - u, 2 sqrt(K s))
     // it is written without cancellation and stays continuous where the two roots meet
     // (s = K / 4 for u = 0: 3.85 1/s with tau 0.10 s at 30 Hz): beyond it the growth is faster
     // than the model holds and the estimate is sqrt(K s). The gain d eta / d s is unbounded at
@@ -1149,7 +1149,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Guidance-side configuration (all node-tunable: leso.* parameters).
+// Guidance-side configuration (leso.* node parameters, sigma_px from perception.bbox_size_std_dev, and a few struct-only defaults).
 // ---------------------------------------------------------------------------
 struct LesoParams {
     // normal channel
@@ -1163,9 +1163,9 @@ struct LesoParams {
     double b0_ff_gate = 0.10;      // d-hat ff engages only when b0 > this
     double a_ff_max = 4.0;         // m/s^2 accel clamp on the d-hat feedforward
     double a_lat_max = 12.0;       // m/s^2 per-channel clamp (HARNESS default;
-                                   // AirSim yaml overrides to 8 — detector noise)
+                                   // the vehicle profile sets its own: [LESO-CFG] alat=)
     // endgame guards
-    double eta_gain_cap = 2.5;     // cap on eta in eta-keyed attenuation only
+    double eta_gain_cap = 2.5;     // unused: loaded by the node, never read (kept for compatibility)
     double vc_own_floor = 6.0;     // m/s, floor on the ownship-closing PN speed
                                    // (early flight / abeam geometry)
     // Scale-free APN bias: a_bias = (N/2)*kR*R_hat*(d_hat - 2*eta*lamdot),
@@ -1190,7 +1190,7 @@ struct LesoParams {
     // boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights)
     // with them, 0.26-0.46 m (median 0.33, 4 flights) without.
     double ground_launch_att_floor_az = 1.0;    // azimuth authority floor in place of the ramp's 0.15 start
-    double ground_launch_atten_floor_az = 0.7;  // azimuth eta-keyed close-attenuation floor (atten_floor otherwise)
+    double ground_launch_atten_floor_az = 0.7;  // azimuth eta-keyed close-attenuation floor (the larger of it and atten_floor applies)
     // Azimuth zenith guard. The az command is the normal acceleration along e_az (horizontal,
     // perpendicular to the LOS azimuth) already; the transverse velocity along e_az is
     // R*cos(el)*lamdot_az, so the kinematic factor is ONE cos(el). The former fixed cos^2(el)
@@ -1206,9 +1206,9 @@ struct LesoParams {
     // keeps the former guard; false applies the kinematic single factor (identical for a level
     // target).
     bool az_zenith_cos2 = true;
-    double x2_deadband = 0.015;    // rad/s, deadband (HARNESS; AirSim yaml 0.03)
+    double x2_deadband = 0.015;    // rad/s, deadband (HARNESS default; the vehicle profile its own)
     double x2_ctrl_tau = 0.02;     // s, EMA on the CONTROL-side lam_dot (HARNESS
-                                   // default — terminal agility; AirSim yaml 0.35:
+                                   // default — terminal agility; the vehicle profile smooths more:
                                    // the raw x2 carries the detector's frame jitter)
     double stale_taper_s = 1.5;    // s without vision -> authority taper
     double stale_tau = 1.0;        // s, exponential decay of authority
@@ -1235,16 +1235,16 @@ struct LesoParams {
     double sft_eta_on  = 0.55;     // 1/s eta_ema terminal entry (0.8 never fired
                                    // in AirSim: the eta EMA peaked ~0.6 under
                                    // Kalman oscillation — slow_r1 passed at 23 m/s)
-    double sft_range_on = 35.0;    // m, scale-free range inside which SFT may engage (0 = no
-                                   // range gate; until 2026-12-21 a 40 px box gate, about this range)
+    double sft_range_on = 35.0;    // m, scale-free range inside which SFT may engage; the range gate is
+                                   // required, 0 = SFT never engages (until 2026-12-21 a 40 px box gate)
     double sft_a_brk   = 4.0;      // m/s^2 design deceleration (slow terminal:
                                    // hits passed at ~13 m/s, misses at 21-24)
     double sft_k_ax    = 1.5;      // axial speed-loop gain
     double sft_a_ax_max = 8.0;     // m/s^2 axial accel clamp
-    // Launch-phase measurement quarantine: seconds after mission start during
-    // which vision updates are ACCEPTED but ignored — the pitch-over delivers
-    // +-0.5 rad LOS outliers (observed el swings 0.9->0.02 rad in 0.4 s) that
-    // poison x2/d before guidance ever engages. 0 = off (harness default).
+    // Launch-phase quarantine: seconds after mission start during which the two angle
+    // channels are HELD (the sight line is kept, the size still feeds the expansion
+    // estimator, nothing is measured into the range) — the pitch-over delivers +-0.5 rad
+    // LOS outliers (el swings 0.9->0.02 rad in 0.4 s) that would poison x2/d. 0 = off.
     double quarantine_s = 0.0;
     // observer / filters
     double wo = kDefaultWo;
@@ -1304,7 +1304,7 @@ struct LesoOutput {
     double lam_az = 0.0, lam_el = 0.0;
     double lam_az_dot = 0.0, lam_el_dot = 0.0;
     double d_az = 0.0, d_el = 0.0;
-    double b0 = 0.0, eta = 0.0;      // size/focal over the fixed width prior (~1/R), 1/t_go
+    double b0 = 0.0, eta = 0.0;      // 1 / R_sf, 0 without a range (~1/R); 1/t_go
     double eta_meas = 0.0;          // 1/s, slope fit at the newest frame (not carried)
     double eta_legacy = 0.0;        // 1/s, the EtaFilter's value (kept running for comparison)
     double eta_slope_raw = 0.0;     // 1/s, slope of ln(size) as the tracker's filtered size has it
@@ -1397,7 +1397,7 @@ public:
     // Decoupled LOS measurement (world frame, from the timestamp-matched camera
     // pose + pixel ray) + bbox size. Returns false when the frame was rejected.
     // tracker_reinit: the tracker re-initialised its box on this frame (its message says so);
-    // it reaches the expansion estimator with the first frame its channels accept.
+    // it reaches the expansion estimator with the first frame fed to it (the marked frame itself in the launch quarantine).
     bool visionUpdate(double lam_az_meas, double lam_el_meas, double size_px,
                       double fx, double t_cam, double t_state_now, double size_y_px = -1.0,
                       bool tracker_reinit = false) {
@@ -1441,7 +1441,7 @@ public:
         if (!(ok_az && ok_el)) return false;   // one glitched channel => reject
         // median-of-5 size prefilter: the tracker's over-bound jitter makes
         // single-frame sizes jump +-25% (observed 107.9->133->120 px through
-        // closest approach); the median feeds BOTH the eta filter and b0
+        // closest approach); the median feeds the legacy EtaFilter only (the slope estimator takes the raw width and height)
         size_hist_[size_idx_ % 5] = size_px;
         ++size_idx_;
         double sorted[5];
@@ -1462,8 +1462,8 @@ public:
     // world accel projected on the current LOS basis, then form the guarded
     // normal-channel commands. No width and no estimator state enters: the
     // observer's known input is scaled by b0 = 1 / R_sf, the scale-free range.
-    // Also runs before the observer's first measurement (the launch quarantine): then the
-    // expansion is carried, nothing is measured into the range, and the output is not valid.
+    // The node calls it only once the observer is initialized, i.e. after the launch
+    // quarantine; called before that it returns valid false and no command.
     LesoOutput step(double t_now, double dt, const Eigen::Vector3d& a_world,
                     double v_des_cruise, double vc_own) {
         LesoOutput out;
@@ -1567,16 +1567,16 @@ public:
         // Scale-free terminal tau law (axial): constant-deceleration arrival
         // expressed with eta only; vc_own is ownship closing (no vision scale)
         // Trigger on the SUSTAINED eta EMA (raw eta spikes to 1-3 at 60 m from
-        // Kalman transients on small bboxes — a spike-triggered tau law braked
-        // the closure at 60 m and stalled it at 40.05 m, deterministically).
-        // DUAL-AND trigger: eta_ema confirmation (τ dynamics, spike-resistant)
-        // AND a monotone RANGE gate (median bbox px — no filter dynamics; the
-        // eta Kalman STARTUP spike (1.67 at 57 m in probe) must not fire the
-        // tau law at mid-course: 60 m braking = 17-45 m stall, measured).
-        // bpx 55 px ~= 35 m for the 1.87 m detector width: braking 23->9 m/s^2
-        // over ~28 m reaches the floor near 7 m.
-        // (Since 2026-12-21 the second gate is the scale-free range inside sft_range_on: a
-        // pixel gate moves with the target's width.)
+        // transients on small bboxes — a spike-triggered tau law braked the
+        // closure at 60 m and stalled it at 40.05 m, deterministically) AND a
+        // RANGE gate: the smoothed scale-free range inside sft_range_on, latched.
+        // Both smooth the same expansion (the EMA over att_eta_tau, the range over
+        // range_window_s): together they delay the trigger and block small or brief
+        // spikes, but neither is an independent check of it, and a large sustained
+        // one passes both. Until 2026-12-21 the gate was a box width of 40 px,
+        // independent of eta (a pixel gate moves with the target's width, hence the
+        // range).
+        // With sft_range_on 0 the range gate never passes: the terminal never engages.
         sft_range_ok_ = sft_range_ok_ ||
             (p_.sft_range_on > 0.0 && range_valid_ && range_sf_ <= p_.sft_range_on);
         if (p_.sft_enable && eta_ema_ >= p_.sft_eta_on && sft_range_ok_) {
@@ -1714,8 +1714,8 @@ private:
         // x2_f: CONTROL-side (EMA-smoothed) lam_dot.
         // PN product on the OWNSHIP closing speed (survey 2026-11-20, passive-
         // seeker practice): a = N*Vc_own*lam_dot with Vc_own = v_own . e_R —
-        // the vision scale (eta_hat spikes, b0 = s/L_nom) leaves the law
-        // ENTIRELY. k_own = Vc_own/Vc_true in [0.6,1.6] for <=4.5 m/s targets
+        // no vision scale enters it (neither eta_hat spikes nor the observer's
+        // b0). k_own = Vc_own/Vc_true in [0.6,1.6] for <=4.5 m/s targets
         // keeps N_eff inside the [2.5,6] stability corridor by construction.
         // (The old N*eta_hat*x2/b0 product hit 562x effective gain on an eta
         // spike at 60 m and spun the vehicle around the target.)
@@ -1766,7 +1766,7 @@ private:
     double held_az_ = 0.0, held_el_ = 0.0;      // ... its line of sight
     double size_hist_[5] = {0, 0, 0, 0, 0};   // median-of-5 size prefilter
     int size_idx_ = 0;
-    bool reinit_pending_ = false;    // a marked frame was seen; it reaches the expansion estimator with the next frame accepted
+    bool reinit_pending_ = false;    // a marked frame was seen; it reaches the expansion estimator with the first frame fed to it (the marked one itself, in the quarantine or once the channels accept it)
     double az_hist_[5] = {0, 0, 0, 0, 0};      // Hampel angle windows
     double el_hist_[5] = {0, 0, 0, 0, 0};
     int hist_idx_ = 0;

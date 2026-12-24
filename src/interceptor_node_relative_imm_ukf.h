@@ -186,9 +186,9 @@ private:
 
     // ---- LESO guidance backend (guidance.backend = "leso") -------------------
     // Angle-space LOS filter + per-channel 3rd-order multi-rate LESO
-    // (leso_guidance.h; Python mirror of record: prototype/leso_core.py).
-    // Replaces ONLY the lateral law (+ bounded terminal vertical term + yaw
-    // feedforward) through AdvancedHybridController's LesoInput. Since
+    // (leso_guidance.h; prototype/leso_core.py is the 2026-11 design, not a mirror).
+    // Replaces the lateral law and (leso.vertical_pn) the vertical law, plus a
+    // yaw feedforward, through AdvancedHybridController's LesoInput. Since
     // 2026-12-21 the backend is width-free: the stack reads no estimator state
     // and no width (its observer input is scaled by 1 / the scale-free range,
     // ownship closing speed / optical expansion), and the guidance's relative
@@ -208,8 +208,8 @@ private:
     double leso_yaw_ff_tau_ = 0.2;     // s, EMA on the yaw feedforward
     double leso_yaw_ff_max_ = 0.5;     // rad/s, cap on the yaw feedforward
     double leso_yaw_ff_ema_ = 0.0;
-    double leso_prev_az_ = 0.0;        // previous tick LOS basis for the tau-law
-    double leso_prev_el_ = 0.0;        // ownship-closing projection
+    double leso_prev_az_ = 0.0;        // previous tick's LOS: the basis of the ownship-closing projection;
+    double leso_prev_el_ = 0.0;        // written by each observer step, read only from a mission's second step on
     // Full-rate diagnostics of the LESO backend (std_msgs/Float64MultiArray on
     // leso.debug_topic at the control rate; empty topic disables). Layout is
     // documented at the publish site in the .cpp.

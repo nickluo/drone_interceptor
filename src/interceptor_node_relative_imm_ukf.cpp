@@ -287,24 +287,24 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.capture_range", 2.0);
     this->declare_parameter<double>("controller.visual_speed_gain", 0.0);
     // Closing-speed cap from the image cue per metre of range ((m/s)/m = 1/s): cap = slope * range.
-    // Above 0 the node derives the per-pixel gain controller.visual_speed_gain stands for, as
-    // slope * focal length * estimation.w_guess (image_speed_gain_px), so one value gives the same
-    // speed profile on any camera and target; controller.visual_speed_gain is then unused.
-    // 0 = off: controller.visual_speed_gain is used as written.
+    // Above 0: the leso backend applies it to the scale-free range directly; the imm_ukf backend
+    // derives the per-pixel gain controller.visual_speed_gain stands for, as slope * focal length
+    // * estimation.w_guess (image_speed_gain_px) - one value, the same speed profile on any camera.
+    // 0 = off; controller.visual_speed_gain is then used as written (imm_ukf backend; the leso backend never reads it).
     this->declare_parameter<double>("controller.visual_speed_slope", 0.0);
     this->declare_parameter<double>("controller.visual_speed_floor", 0.0);
     this->declare_parameter<double>("controller.terminal_speed_floor", 0.0);
     this->declare_parameter<double>("controller.terminal_speed_bbox_threshold", 120.0);
     this->declare_parameter<double>("controller.terminal_speed_los_rate_threshold", 0.05);
     // ---- LESO guidance backend (guidance.backend = "leso") --------------------------------
-    // Angle-space LOS filter + 3rd-order multi-rate LESO replacing the lateral
-    // law (see leso_guidance.h / doc/leso_dev_plan.md section 4). Defaults are
-    // the prototype-swept values (30 Hz vision + 100 Hz IMU); wo tuning cap is
-    // ~22 (noise-governed; the discrete instability the doc's batch gains had
-    // does not exist in the ZOH form, but the a_cmd jitter grows with wo).
+    // Angle-space LOS filter + 3rd-order multi-rate LESO behind the lateral law and, with
+    // leso.vertical_pn, the vertical law (see leso_guidance.h / doc/leso_dev_plan.md section 0).
+    // Defaults are the prototype-swept values (30 Hz vision + 100 Hz control rate); wo is
+    // capped at ~22 (noise-governed; the discrete instability the proposal's batch gains had
+    // does not exist in the epoch correction, but the a_cmd jitter grows with wo).
     this->declare_parameter<std::string>("guidance.backend", "imm_ukf");
-    // Consumed as the LESO eta filter's size-noise sigma (retained profile key,
-    // previously declared only in the yaml).
+    // Consumed as the size-noise sigma of the legacy size-Kalman eta filter (leso.eta_estimator:
+    // kalman); a profile key the node also declares.
     this->declare_parameter<double>("perception.bbox_size_std_dev", 2.0);
     this->declare_parameter<double>("leso.wo", 15.0);
     this->declare_parameter<double>("leso.N", 5.5);              // slow-LOS navigation constant
@@ -317,7 +317,7 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("leso.b0_ff_gate", 0.10);    // d-hat ff close-range gate
     this->declare_parameter<double>("leso.a_ff_max", 4.0);       // m/s^2 d-hat ff clamp
     this->declare_parameter<double>("leso.a_lat_max", 12.0);     // m/s^2 per-channel clamp (the harness profile's; the vehicle profile carries its own - [LESO-CFG] alat= says which)
-    this->declare_parameter<double>("leso.eta_gain_cap", 2.5);   // 1/s, cap on eta in N*eta
+    this->declare_parameter<double>("leso.eta_gain_cap", 2.5);   // 1/s, unused: loaded, never read by leso_guidance.h
     this->declare_parameter<double>("leso.eta_atten_lo", 1.0);   // eta-keyed close attenuation
     this->declare_parameter<double>("leso.eta_atten_hi", 3.0);
     this->declare_parameter<double>("leso.atten_floor", 0.4);
@@ -326,19 +326,19 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // cross-track error the target opens before the craft is free is then worked off late and
     // fast; 2026-12-03). Applied when the stack is reset for a ground-launch mission, nowhere else.
     this->declare_parameter<double>("leso.ground_launch_att_floor_az", 1.0);    // authority floor in place of the ramp's 0.15 start
-    this->declare_parameter<double>("leso.ground_launch_atten_floor_az", 0.7);  // eta-keyed close-attenuation floor (leso.atten_floor otherwise)
+    this->declare_parameter<double>("leso.ground_launch_atten_floor_az", 0.7);  // eta-keyed close-attenuation floor (the larger of leso.atten_floor and this one applies)
     // Azimuth zenith guard: cos^2(el) as before (true) or the kinematic single cos(el) (see
     // LesoParams::az_zenith_cos2).
     this->declare_parameter<bool>("leso.az_zenith_cos2", true);
-    this->declare_parameter<double>("leso.x2_deadband", 0.015);  // rad/s (harness; AirSim yaml 0.03)
-    this->declare_parameter<double>("leso.x2_ctrl_tau", 0.02);   // s, EMA on control-side lam_dot (harness; AirSim yaml 0.35)
+    this->declare_parameter<double>("leso.x2_deadband", 0.015);  // rad/s (harness default; the vehicle profile sets its own)
+    this->declare_parameter<double>("leso.x2_ctrl_tau", 0.02);   // s, EMA on control-side lam_dot (harness default; the vehicle profile smooths more)
     this->declare_parameter<double>("leso.d_max", 15.0);         // rad/s^2 x3 clamp
     this->declare_parameter<double>("leso.innov_gate", 0.35);    // rad, vision innovation gate cap
     this->declare_parameter<double>("leso.eta_q", 0.02);         // (1/s)^2/s eta PSD (harness; AirSim yaml 0.01)
     this->declare_parameter<double>("leso.eta_sigma_frac", 0.0);// multiplicative size 1-sigma (harness; AirSim yaml 0.15)
     this->declare_parameter<double>("leso.eta_r_floor", 0.01);   // eta measurement-variance floor
-    this->declare_parameter<double>("leso.quarantine_s", 0.0);   // s after mission start: ignore
-                                                                 // vision (launch pitch-over outliers)
+    this->declare_parameter<double>("leso.quarantine_s", 0.0);   // s after mission start: hold the angle
+                                                                 // channels (launch pitch-over outliers); 0 = off
     this->declare_parameter<double>("leso.stale_taper_s", 1.5);  // s without vision -> taper
     this->declare_parameter<double>("leso.att_eta_on", 0.5);    // 1/s, eta at/above: full authority
     this->declare_parameter<double>("leso.att_eta_tau", 0.5);   // s, authority-ramp eta EMA
@@ -374,7 +374,7 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // AirSim flight until 2026-11-25).
     this->declare_parameter<double>("leso.sft_eta_on", 0.55);  // 1/s
     this->declare_parameter<double>("leso.sft_a_brk", 4.0);    // m/s^2
-    this->declare_parameter<double>("leso.sft_range_on", 35.0); // m, scale-free range gate (0 = none)
+    this->declare_parameter<double>("leso.sft_range_on", 35.0); // m, scale-free range gate (0 = the scale-free terminal never engages)
     // Elevation PN as the vertical law (see LesoInput.vertical_pn).
     this->declare_parameter<bool>("leso.vertical_pn", true);
     // The elevation command's along-LOS part -a_el*sin(el) (see LesoInput.el_along_los).
@@ -488,9 +488,10 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     
     const double rate_tc = this->get_parameter("control.rate_tc").as_double();
     const bool rate_attenuation = this->get_parameter("control.rate_control_attenuation").as_bool();
-    // First-order low-pass coefficient on body-rate output.
-    // EMA form: out_new = out_old + ctrl_coeff_ * (raw - out_old). Attenuates high-frequency
-    // cmd jumps from estimator/guidance noise before they reach the attitude controller.
+    // Fixed gain on the body-rate command (no filter state; see below).
+    // The coefficient a first-order low-pass of time constant rate_tc would use, applied below
+    // as a fixed gain on the body-rate command (out = ctrl_coeff_ * raw: no filter state).
+    // It scales the whole command down before it reaches the attitude controller.
     if (!use_simulation_ && rate_attenuation && rate_tc > 1e-6 && control_rate_ > 1e-6) {
         ctrl_coeff_ = 1.0 - std::exp(-1.0 / (control_rate_ * rate_tc));
     } else {
@@ -1423,7 +1424,7 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
     const double v = msg->bbox.center.position.y - cam_cy_;
     // The bbox WIDTH is the size s of everything that models a FIXED physical width W through
     // the pinhole model s = focal*W/depth: the UKF size channel, the radar width anchor, the
-    // terminal brake, the size gate, and the range scale the LESO backend takes from the width.
+    // terminal brake and the size gate (the imm_ukf backend's); the leso backend fits the width's growth only.
     // The target's image height varies with viewing angle and attitude (a banked/tilted drone),
     // so max(size_x,size_y) can latch onto the unstable height and inflate/corrupt the scale.
     // The one consumer of the height is the LESO expansion estimator, which fits the geometric
@@ -1527,6 +1528,11 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
         "bbox=%d%s size=%.1f init=%d->%d", has_bbox, (has_bbox && !bbox_ok) ? "(rejected)" : "",
         s, was_initialized, estimator_->initialized);
 
+    // (Both backends: the estimator initialises on the first frame that carries a consistent
+    // box - on the leso backend the same frame that first feeds the observer below - or on the
+    // first radar fix, so this return withholds from the observer only the frames the radar
+    // rejected before the lock. It also keeps process_camera's NaN return of a no-box frame out
+    // of the cache.)
     if (!estimator_->initialized) return;
 
     // Vision owns the guidance cache as soon as a CONSISTENT bbox is in hand (the radar is for
@@ -1588,8 +1594,8 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
             const double t_state = (last_leso_step_t_ > 0.0) ? last_leso_step_t_ : t_now;
             leso_.visionUpdate(lam_az_feed, lam_el_feed, s, cam_fx_, t_now, t_state, msg->bbox.size_y, leso_reinit_pending_);
             leso_reinit_pending_ = false;
-            // los_az_world / los_el still hold the RAW pixel+pose LOS here (the
-            // estimator-LOS switch only rebinds the local lam_*_feed copies)
+            // los_az_world / los_el still hold the RAW pixel+pose LOS here (the aim
+            // shift above only rebinds the local lam_*_feed copies)
             leso_raw_az_ = los_az_world;
             leso_raw_el_ = los_el;
             leso_raw_t_ = t_now;
@@ -2115,11 +2121,11 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     }
     // ---- LESO backend step (guidance.backend = "leso") ---------------------------
     // Predict at the control rate with the measured ownship world accel. The
-    // LESO stack reads no estimator state: its only width dependence is the
-    // observer's known-input scale b0 = s/L_nom, with L_nom the FIXED prior
-    // estimation.w_guess (until 2026-11-30 leso.use_estimator_width could put
-    // the IMM-UKF's x(9) there). Locks: sequential scoped (odom already
-    // released, then leso) — no nesting with the bbox path (estimator -> leso).
+    // LESO stack reads no estimator state and no width: the known-input scale
+    // of its observer is b0 = 1 / R_sf, the inverse of the scale-free range it
+    // forms itself (until 2026-12-21 b0 = s/L_nom, L_nom the FIXED prior
+    // estimation.w_guess). Locks: sequential scoped (odom already released,
+    // then leso) — no nesting with the bbox path (estimator -> leso).
     LesoInput leso_in;
     // With the LESO backend the legacy lateral law only runs during the observer's launch
     // quarantine; the controller's ground-launch branch keys on that and takes the observer's
@@ -2129,15 +2135,21 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     if (leso_backend_) {
         std::lock_guard<std::mutex> ll(leso_mtx_);
         if (leso_.initialized()) {
+            // the first step of this mission: the stamp is reset with the stack
+            const bool first_leso_step = !(last_leso_step_t_ > 0.0);
             const double dt_leso = clamp(
-                (last_leso_step_t_ > 0.0) ? t_now - last_leso_step_t_ : 1.0 / control_rate_,
+                first_leso_step ? 1.0 / control_rate_ : t_now - last_leso_step_t_,
                 0.001, 0.05);
             last_leso_step_t_ = t_now;
-            // ownship closing speed for the tau law: IMU strapdown own velocity
-            // projected on the CURRENT LOS estimate (PURE ownship — no vision
-            // scale). Two-pass: previous tick's lam gives the basis now.
+            // ownship closing speed (the scale-free range, both channel commands, the eta carry): IMU
+            // strapdown own velocity projected on the sight line (PURE ownship — no vision
+            // scale). Two-pass: the previous tick's lam gives the basis now. A mission's first
+            // step has none: it takes the guidance bearing of this tick (the measured sight
+            // line until the observer is active), never a member an earlier mission left.
+            const double basis_az = first_leso_step ? az_guid : leso_prev_az_;
+            const double basis_el = first_leso_step ? el_guid : leso_prev_el_;
             const double vc_own = static_cast<double>(
-                own_vel_now.dot(leso::losRAz(leso_prev_az_, leso_prev_el_)));
+                own_vel_now.dot(leso::losRAz(basis_az, basis_el)));
             const leso::LesoOutput lout = leso_.step(
                 t_now, dt_leso, a_world_now,
                 this->get_parameter("controller.v_des").as_double(), vc_own);
@@ -2276,21 +2288,22 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     cmd->armed = true;
     cmd->control_mode = quadrotor_msgs::msg::ControlCommand::BODY_RATES;
     cmd->collective_thrust = ctrl[0];
-    // EMA low-pass on body rates: out_new = out_old + ctrl_coeff_*(raw - out_old).
-    // Attenuates high-frequency cmd jumps (from estimator/guidance noise) before the attitude
-    // controller, suppressing pitch/roll/yaw oscillation.
-    // Rate scaling: ctrl_coeff_ scales the raw body-rate command. This acts as a
-    // fixed gain reduction (~0.39 with rate_tc=0.02) that damps the attitude loop.
-    // Correct for AirSim/real hardware (inner attitude loop adds gain). For the Python
-    // sim (bodyrates execute directly) this under-powers the UAV, but retuning K_att
-    // for EMA full authority is a separate task. Keep gain form as the stable baseline.
+    // Rate scaling of the body-rate command: out_new = ctrl_coeff_ * raw. There is no
+    // filter state (the coefficient is what a first-order low-pass of time constant
+    // rate_tc would use, see the parameter load): a fixed gain, not an EMA. It
+    // attenuates the command (estimator/guidance noise) before the attitude controller,
+    // suppressing pitch/roll/yaw oscillation - a fixed gain reduction (~0.39 with
+    // rate_tc=0.02) that damps the attitude loop.
+    // Correct for AirSim/real hardware (inner attitude loop adds gain). The Python sim
+    // (use_simulation, bodyrates execute directly) bypasses the coefficient (ctrl_coeff_ = 1);
+    // retuning K_att for full authority is a separate task. Keep the gain form as it is.
     cmd->bodyrates.x = ctrl_coeff_ * ctrl[1];
     cmd->bodyrates.y = ctrl_coeff_ * ctrl[2];
     cmd->bodyrates.z = ctrl_coeff_ * ctrl[3];
     last_cmd_ = Eigen::Vector3d(cmd->bodyrates.x, cmd->bodyrates.y, cmd->bodyrates.z);
     // Capture the last good (detected) command for terminal coast-on-dropout. Stored AFTER the
-    // EMA low-pass so coast reproduces the exact last-published attitude/thrust (straight-line
-    // flight) rather than a raw guidance jump.
+    // ctrl_coeff_ rate scaling so coast reproduces the exact last-published attitude/thrust
+    // (straight-line flight) rather than a raw guidance jump.
     if (cache.has_bbox) {
         last_bbox_time_ = cache.update_time;
         last_good_range_ = range_guid;
@@ -2315,7 +2328,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         //  53 the range the guidance read (|r_guid|)  54, 55 the bearing it was given (az, el)
         //       56 az_bore  57 los_az_err
         //  58 boresight_el(NaN=none)  59 roll  60 pitch  61 yaw  62 own v_z  63 axial_speed  64 t_rel
-        //  65 cmd thrust  66..68 cmd body rates (post EMA, as published)
+        //  65 cmd thrust  66..68 cmd body rates (after the rate scaling, as published)
         //  69 a_fwd (axial command after caps/jerk)  70 v_des_eff  71 tilt_fwd_raw (before FOV/window clamps)
         //  72 tilt_fwd (final attitude reference)  73 for_excess (target below the gimbal-window keep zone)
         //  74 eta_meas (slope fit at the newest frame)  75 eta_legacy (the size Kalman filter, still running)

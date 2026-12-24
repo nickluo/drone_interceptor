@@ -12,8 +12,8 @@
 //      contribution (a_M.el > 0 enters as -b0*a_M).
 //   4. Observer tracking: a known 2nd-order lambda trajectory (constant d)
 //      -> x2 tracks lambda_dot, d-hat converges.
-//   5. ZOH noise boundedness: 30 Hz static-target measurements with 1.5 px
-//      noise -> |x2| stays well under 0.05 rad/s (leso.md 9-phase-1 spec).
+//   5. Observer noise boundedness: 30 Hz static-target measurements with 1.5 px
+//      noise -> |x2| stays well under 0.05 rad/s (the phase-1 criterion of the 2026-11 proposal, leso.md appendix A.1).
 //   6. Eta filter: constant-V closing -> eta -> Vc/R; eta^2 predict keeps the
 //      mid-course error small vs a CV predict.
 //   7. Dropout: 0.5 s gap resets (no wild x2 kick); adaptive innovation gate
@@ -151,7 +151,7 @@ static void test_observer_tracking() {
     std::printf("  [info] tracking: x2_rmse=%.4f mean|d_err|=%.3f\n", x2_rmse, d_err);
 }
 
-static void test_zoh_noise_bounded() {
+static void test_observer_noise_bounded() {
     // Static target, 30 Hz noisy measurements: |x2| p95 must stay under the
     // leso.md phase-1 acceptance (0.05 rad/s) — max excursions may exceed it
     // briefly.
@@ -169,7 +169,7 @@ static void test_zoh_noise_bounded() {
     }
     std::sort(x2s.begin(), x2s.end());
     const double p95 = x2s[x2s.size() * 95 / 100];
-    CHECK(p95 < 0.05, "ZOH correction noise: |x2| p95 < 0.05 rad/s");
+    CHECK(p95 < 0.05, "observer noise: |x2| p95 < 0.05 rad/s");
     std::printf("  [info] noise: |x2| p95=%.4f max=%.4f\n", p95, x2s.back());
 }
 
@@ -339,7 +339,7 @@ int main() {
     test_decoupling_invariance();
     test_ownship_accel_sign();
     test_observer_tracking();
-    test_zoh_noise_bounded();
+    test_observer_noise_bounded();
     test_eta_filter();
     test_delayed_measurement();
     test_dropout_and_gate();

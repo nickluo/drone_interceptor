@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
-"""LESO guidance core — pure-Python mirror of the planned C++ src/leso_guidance.h.
+"""LESO guidance core — the 2026-11 pure-Python prototype of src/leso_guidance.h.
 
-Implements doc/leso.md adapted to the existing stack (see doc/leso_dev_plan.md):
+STATUS (2026-12-24): a design record, no longer a mirror of the C++ stack. The stack has been
+width-free since 2026-12-21: its observer input is scaled by b0 = 1 / R_sf with
+R_sf = Vc_own / eta, the expansion comes from a slope fit of the box size, the azimuth
+channel's kinematic cos(el) sits inside the a_lat_max clamp, and the axial chain is the
+controller's. This file still scales b0 by a width prior (b0 = s / L_nom), filters eta
+with a Kalman filter and flies its own axial chain. Its MultiRateLESO3 below already
+corrects at the measurement epoch; the "correct:" paragraph of this docstring describes
+the form that one replaced. The current design: doc/leso.md (requirement, principles,
+scheme) and doc/leso_dev_plan.md (implementation).
+
+What follows is the docstring as the prototype's code left it in 2026-11 (the paragraph on what it
+mirrored was added 2026-12-17):
 
 GyroDecoupledLos (camera_pose_history + pixel ray):
     pixel ray (RDF optical frame) x timestamped camera->world quaternion

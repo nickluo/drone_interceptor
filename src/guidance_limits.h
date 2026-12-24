@@ -126,7 +126,7 @@ inline ScaleFreeRange scaleFreeRange(double vc_own, double eta, double vc_min)
 // (gain_px / (focal * width)) * range: the slope in (m/s)/m (1/s) is the camera- and
 // target-independent form of the tuning, and this is the gain for the camera and the target
 // actually flown (the resolved focal length and the width prior). The leso backend applies the
-// slope to its scale-free range directly (AdvancedHybridController::set_visual_speed_slope).
+// slope to its scale-free range directly (AdvancedHybridController::set_scale_free_speed_laws).
 inline double image_speed_gain_px(double slope, double focal_px, double width_m)
 {
     if (!std::isfinite(slope) || slope <= 0 ||

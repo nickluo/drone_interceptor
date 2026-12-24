@@ -1500,7 +1500,7 @@ def run_scenario(name, target_init_pos, target_vel_fn, uav_init_pos, uav_init_ya
     target_pos = np.array(target_init_pos, dtype=float)
     target_vel = np.array(target_vel_fn(0.0), dtype=float)
 
-    # EMA rate filter (mirror node ctrl_coeff_)
+    # first-order rate filter with the node's coefficient (the node applies it as a fixed gain)
     if RATE_ATTEN and RATE_TC > 1e-6 and CONTROL_RATE > 1e-6:
         ctrl_coeff = 1.0 - np.exp(-1.0 / (CONTROL_RATE * RATE_TC))
     else:

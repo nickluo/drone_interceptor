@@ -126,9 +126,11 @@ if(BUILD_TESTING)
     target_link_libraries(controller_launch_quarantine_test m)
     add_test(NAME controller_launch_quarantine_test COMMAND controller_launch_quarantine_test)
 
-    # Pins an airborne engagement, the boost without an accelerometer reading and the observer stack
-    # bit-for-bit against a table recorded before the held-only boost refactor, and the ground-launch-only
-    # guidance branches (test/rail_exit_golden.h).
+    # Pins an airborne engagement and the boost without an accelerometer reading bit-for-bit against the
+    # tables recorded before the held-only boost refactor, the observer stack against its table re-recorded
+    # on 2026-12-21 for the width-free stack and the azimuth clamp's order, and the ground-launch-only
+    # guidance branches
+    # (test/rail_exit_golden.h).
     add_executable(controller_rail_exit_test test/controller_rail_exit_test.cpp)
     target_link_libraries(controller_rail_exit_test m)
     add_test(NAME controller_rail_exit_test COMMAND controller_rail_exit_test)

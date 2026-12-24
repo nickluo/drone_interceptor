@@ -1,10 +1,567 @@
-# LESO 视线导引研发计划(Gyro-Decoupled LOS + 3rd-Order LESO)
+# LESO 视线导引研发实现与记录(Gyro-Decoupled LOS + 3rd-Order LESO)
 
-**状态**: P0 设计定案中(数学对抗验证进行中,结论回填 §4)
-**日期**: 2026-11-16
-**输入**: [leso.md](leso.md) 设计文档 + 现有 relative IMM-UKF 栈全部源码勘察
+**状态**: P11 完成(2026-12-24)。去宽度先验已提交(drone_interceptor `ed6b916`、`3ee66aa`);文档对齐与收尾修正(P11)未提交。现行实现见 [leso.md](leso.md) 和本文 §0
+**日期**: 2026-11-16 创建;2026-12-24 对齐文档(§0 是现状与实现细节)
+**输入**: [leso.md](leso.md)(需求、原理与实现方案)+ 现有 relative IMM-UKF 栈全部源码勘察
 
 ---
+
+## 0. 现状(2026-12-24)
+
+### 0.1 怎么读这份文档
+
+这份文档是 `leso` 后端的具体研发实现。需求、原理和实现方案在 [leso.md](leso.md)。
+
+- §0 是现状:§0.2 各阶段的日期和状态;§0.3 原计划与现行实现的对照;§0.4 现行实现的逐项细节;§0.5 参数全表;§0.6 测试与验证;§0.7 代码索引;§0.8 文档之外已清理和仍留着的。
+- §1–§5 是 2026-11-16 创建、11-19 闭环的计划,原文保留,其中有 11-30 和 12-14 的就地更新。已经不是现行设计的条目旁边有带日期的旁注。
+- §3–§5 之间和 §5 之后是按日期的研发记录(P1 结果 … P11),后面的条目取代前面的。各段里写的“未提交”是当时的状态,现在的提交状态以 `git log` 为准。
+- 代码行号对应 `3ee66aa` 加上 P11 改动之后的工作树;参数值取自 `config/relative_imm_ukf_params.yaml`,真机与仿真共用这一份。
+
+### 0.2 分阶段与状态
+
+| 阶段 | 日期 | 做了什么 | 状态 | 记录 |
+|---|---|---|---|---|
+| P0 设计定案 | 2026-11-16 | 离散校正公式、ENU 基底、归一化与限幅、控制分配、门控策略、η 滤波、丢帧策略、ω_o 默认值 | 完成。4.1、4.2 仍是现行设计;4.3–4.8 的一部分后来被取代(见 §4 的旁注) | §4 |
+| P1 纯 Python 原型 | 2026-11-16 | `prototype/leso_core.py` 与闭环仿真 | 完成。它镜像的是当时的设计,与现在的 C++ 栈不再对应 | §3、P1 结果 |
+| P2 C++ 实现与节点集成 | 2026-11-16 起 | `src/leso_guidance.h`;`guidance.backend` 开关 | 完成,之后一直随日志里的各段修改。现行形态见 §0.4 | §3 |
+| P3 ROS harness A/B | 2026-11-16 | `run_scenario.sh` 双后端同场景对比 | 完成 | P3 结果 |
+| P4 AirSim 验证 | 2026-11-16 ~ 11-20 | 链路打通;orbit 终局;尺度无关架构(法向 Vc_own 乘积律、η 键权限斜坡、SFT) | 完成。SFT 和 APN 偏置保留在代码里,剖面里是关的 | P4 各段 |
+| P5 90% 成功率攻关 | 2026-11-20 | 垂直过飞与横向脱靶的逐项修复 | 完成并被后续取代:现行垂直律是高低通道 PN(2026-11-25) | P5、P5 续 |
+| 原计划的 P5 收尾 | — | 参数表、调参口诀、AGENTS.md / CLAUDE.md 增补、RK3576 移植要点 | 部分:参数全表在 §0.5(2026-12-24 补);AGENTS.md 和 CLAUDE.md 在 P8 时更新过,其余过时之处已于 2026-12-24 随 P11 修正(清单见 P11 第 2 节);调参口诀和 RK3576 移植要点没有写 | §3 |
+| P6 根因定位 | 2026-11-25 | 全速率记录与离线回放;观测器校正移到量测历元并回放;高低通道改为垂直 PN;任务期间用陀螺积分姿态;瞄准下移 | 完成 | P6 |
+| P7 收敛与 P7 续 1–32 | 2026-11-25 ~ 12-04 | 两个仿真链路的间歇性故障;云台窗口;去旋转位姿来源的清理;η 估计器换成斜率拟合(续 28);地面发射助推(续 29、31、32) | 完成。其中一部分是仿真器和发射机构的修复,不在导引栈里 | P7、P7 续 1–32 |
+| P7 续 6–9 | 2026-12-07 | 返航判据、验收场景偏低、悬停交接的横向脱靶(续 6);撞球后与触地后的仿真器行为(续 7–9) | 完成。续 7–9 是仿真器的修复 | 同名的四段 |
+| P8 去宽度先验 | 2026-12-18 ~ 12-21 | 尺度无关距离 `R_sf`,`b0 = 1/R_sf`,距离门改读 `R_sf` | 完成,已提交 `ed6b916` | P8 |
+| P9 手持发射 20 m @ 8 m/s 脱靶 | 2026-12-21 下午 | 方位钳位的顺序(`cos(el)` 移到钳位之内);穿越检测的两道护栏 | 完成,已提交 `ed6b916` | P9 |
+| P10 `a_lat_max` 定值与到达几何 | 2026-12-21 晚 | `a_lat_max` 18;陡仰角爬升下限 55°;`arrival_axial_margin` 1.15 写进剖面 | 完成,已提交 `ed6b916`、`3ee66aa` | P10 |
+| P11 文档对齐与收尾 | 2026-12-24 | 两份文档按“需求、原理、方案”和“具体实现”分工重写;文档之外的过时说明和注释清理;观测器闭合速度的投影基准修正 | 完成,未提交 | P11 |
+
+### 0.3 与原计划(§1–§5)的对照
+
+§1–§5 是 2026-11-16 创建的计划。之后设计主要变了三次:2026-11-25 观测器的校正移到量测历元并回放,高低通道成为垂直律(P6);η 换成框尺寸的斜率拟合(P7 续 28,2026-12-01 ~ 12-02;代码头注释记的是 11-30);2026-12-21 `leso` 后端不再读目标宽度先验和由它缩放的距离估计(P8–P10)。被取代的条目在原文旁边有带日期的旁注。
+
+| 计划里的说法(§1–§5) | 现行实现 | 详见 |
+|---|---|---|
+| η 滤波:§1 第 3 条写 α-β,§4.4 定案为对数域稳态 Kalman | 框尺寸对数的局部斜率拟合,并撤销跟踪器的尺寸滤波(`leso.eta_estimator: slope`);对数域 Kalman 只作旧配置 | §0.4.2、P7 续 28 |
+| 法向通道 `a = N·η·λ̇/b₀`,`b₀ = s/L_nom`,`L_nom = w_guess`(§2 关键论断、§4.3) | `a = N_eff·Vc_own·λ̇`,按 `leso.a_lat_max` 钳位。`b₀ = clamp(1/R_sf, 0.005, 2)`,`R_sf = Vc_own/η` 是尺度无关距离,不含目标宽度 | §0.4.3、§0.4.5;P7 续 27、P8 |
+| η 的输入是 `size_x/fx`(§2、§4.3) | 输入是像素尺寸 `√(宽·高)`,不除焦距 | §0.4.2;P7 续 28 |
+| IMM-UKF 并行运行,供距离键控门控(§2、§4.6) | 门控读“观测器方位 × `R_sf`”的相对矢量,距离未知时都不动作。IMM-UKF 仍然运行,只剩日志、调试数组、`imm_ukf` 后端和雷达交接读它 | §0.4.6、§0.4.7;P8 |
+| 观测器喂 IMM-UKF 滤波后的方位(`use_estimator_los`,§5 第 5 行) | 观测器只吃实测视线角(像素 + 时间戳对齐的相机位姿) | §0.4.1;P8 |
+| 预测挂在 `imu_callback`,500 Hz(§2) | 预测在控制定时器里,`control.rate`(剖面 100 Hz) | leso.md §3.1 |
+| 高低通道是终端段内 ≤3 m/s² 的附加垂直项(§4.5) | 高低通道就是垂直律(`leso.vertical_pn`),另有沿视线分量和陡仰角爬升下限 | §0.4.6;P6、P10 |
+| 观测性 dither 保留(§4.5) | `leso` 后端上关闭 | §0.4.6;P8 |
+| t_cam 对齐用一阶回推,修正按 ZOH 连续式(§4.7) | 校正移到量测历元,之后用存下的输入回放到当前(2026-11-25) | §0.4.4;P6 |
+| 偏航前馈 `k_ff` 0.5→1.0(§4.5) | 机制在,剖面里 `leso.yaw_ff_gain: 0.0` | §0.4.6 |
+| 图像限速的增益按检测器等效宽度校准(§5 第 8 行) | `leso` 后端不读像素门限:终端速度地板看 `controller.terminal_speed_range`,图像限速是 `controller.visual_speed_slope × R_sf` | §0.4.6;P8 |
+| 轴向终端减速(SFT)接替轴向堆栈(P4 终局 #3) | 剖面里 `leso.sft_enable: false`;轴向律读 `R_sf` | §0.4.5、§0.4.6 |
+
+### 0.4 现行实现详解
+
+以下是逐项的实现细节,函数和行号见 §0.7。原理和整体方案见 [leso.md](leso.md)。
+
+#### 0.4.1 坐标系与量测链
+
+**基底。** 世界系是 ENU,z 轴向上。视线单位向量 `q` 给出两个角:`λ_az = atan2(q_y, q_x)`,`λ_el = +asin(q_z)`,仰角向上为正。三个正交的单位向量构成右手系,`ê_az × ê_el = ê_R`:
+
+```
+ê_R  = [ cos(el)·cos(az),   cos(el)·sin(az),   sin(el)  ]
+ê_az = [ −sin(az),          cos(az),           0        ]      水平,在视线的逆时针一侧
+ê_el = [ −sin(el)·cos(az),  −sin(el)·sin(az),  cos(el)  ]      z 分量为 +cos(el),向上为正
+```
+
+方位通道的指令沿 `ê_az`,高低通道的指令沿 `ê_el`。v1 原方案的 NED 基底把高低通道镜像了,见 leso.md 附录 A.0 的对照表。
+
+**从像素到视线角。** 节点在每一帧上做四步(`bbox_callback`,函数名是 `RelativeIMMUKFEstimator::pixel_to_los_nav`):
+
+1. `u = 框中心 x − c_x`,`v = 框中心 y − c_y`,主点来自相机内参。
+2. 相机系(RDF:x 向右,y 向下,z 沿光轴)里的射线是 `normalize(u/fx, v/fy, 1)`。
+3. 用这一帧时间戳上的相机姿态把射线转到世界系。相机姿态来自 `/fpv/gimbal` 的 `q_C_W`(消息是 FLU 约定,节点先转成 RDF),合成矩阵是 `R_b2c = q_C_Wᵀ · R_b2n`,于是 `q = q_C_W · 射线`,归一化。没有云台消息时退回发射架的安装角。
+4. `λ_az = atan2(q_y, q_x)`,`λ_el = asin(clamp(q_z, −1, 1))`。
+
+第 3 步把机身的旋转和云台的转动都从视线角里去掉了。时间戳对齐由 `camera_pose_history.h` 完成:先找时间戳完全相同的样本;找不到时,如果这一帧比最新样本晚不超过 50 ms,就用最新样本;否则在前后两个样本之间做球面插值,要求两个样本相隔不超过 0.2 s。都对不上时这一帧被跳过,并给出限频告警。
+
+**本机运动。** `imu_callback` 在每个 IMU 消息上计算 `a_world = R_b2n · (f_IMU − imu_bias) − [0, 0, g]`,并把 `a_world` 积分成本机速度 `own_vel`。姿态 `R_b2n` 是机体(FLU)到世界系的旋转;剖面里 `estimation.gyro_attitude_during_mission` 为真,任务期间它从 FC 姿态出发用陀螺积分,不直接用每个消息里的姿态。本机速度在任务起点清零,只在一个任务的时间里有效;开了雷达时它还会向雷达速度缓慢修正(leso.md §3.7)。`a_world` 投影到 `ê_az` 和 `ê_el` 上,就是观测器两个通道的已知输入。
+
+**喂给观测器的视线角。** 观测器只吃实测视线角,不吃 IMM-UKF 的方位。有尺度无关距离时(`leso_.rangeValid()`),如果 `leso.aim_drop_m` 不为 0,喂进去的是“框中心下方 `aim_drop_m` 米处那个点”的方位:方位角不变,高低角降低。没有距离时喂框中心本身,并告警一次。剖面的值是 0.1 m;仿真任务脚本写 0.20 m。
+
+**跟踪器重初始化的标记。** 跟踪器重初始化框的那一帧带 `Detection2D.id = "reanchored"`。节点看到它就置一个标志,随这一帧传给膨胀率估计器(§0.4.2),让估计器跳过框跳变之后的沉降时间。这一帧没能送到估计器时,标志留给之后被接受的第一帧;带标记的这一帧自己没有可用的框时,标志随之丢弃,这只在开了雷达时才会发生。这个标记只在 `leso` 后端被读取。
+
+#### 0.4.2 膨胀率估计器
+
+类名是 `EtaSlopeEstimator`。它对框尺寸的对数做局部的最小二乘抛物线拟合,取斜率。`leso.eta_estimator` 的默认值 `slope` 选用它;另一个取值 `kalman` 是旧的尺寸 Kalman 滤波 `EtaFilter`,只作兼容保留。
+
+**输入。** 每一帧的原始宽 `w = size_x` 和高 `h = size_y`,缺高时用宽。尺寸取几何平均 `size = √(w·h)`,单位是像素,不乘也不除焦距。存下来的量是 `y = ln(size)` 和这一帧的时间戳。
+
+**帧的接纳。** 以下四种帧被丢弃,估计器的状态不变:时间戳早于已存最新帧的;宽或高不超过 1 px 的;尺寸或时间戳不是有限数的;与最新帧相隔不到 0.12 个帧周期的,即 4 ms 以内的重放帧。
+
+**窗口。** 框在增长时,窗长取 `clamp(eta_window_gain / η, eta_window_min, eta_window_max)`,剖面下是 0.3–1.5 s,`gain` 为 0.4 s,η 越大窗越短。这里的“在增长”指上一次拟合的斜率为正,并且没有在减速:拟合预期每帧增长 2% 以上而这一帧不到它的一半,或者这一帧缩小了 3% 以上,都算减速。框不增长或者在减速时,窗长保持上一次的值:按 η = 0 去算会跳到最长的窗,把飞过目标之前的增长也拟合进去。第一次拟合之前和一次跳过之后用 `η_start = 0.15` 代替 η。窗口不会越过最后一次丢帧之后的第一帧。存下来的跨度不到 `eta_window_min` 时不做拟合。
+
+**拟合。** 对窗内未被门控的帧拟合 `y = a + b·x + c·x²`,`x = (t − t_ref)/窗长 ∈ [−1, 0]`,`t_ref` 是参与拟合的最新一帧的时间戳。至少要 5 帧,一次跳过之后的第一次拟合要 7 帧。参与拟合的点不少于 7 个时,拟合之后做一轮稳健剔除:残差超过 `max(eta_reject_sigma × 1.4826 × MAD, 0.004)` 的点被丢掉,剩余的点在 5 个以上时重新拟合。只有 5 或 6 个点的拟合原样采用。
+
+**从斜率到 η。** 抛物线在最新帧处的斜率 `s = b/窗长` 是跟踪器滤波之后的尺寸的斜率。跟踪器对框尺寸做了一阶滤波(时间常数记为 τ,取 `leso.eta_size_tau`,默认 0.10 s),所以要先把它撤销:
+
+```
+D     = 1/30 s                                  帧周期,编译期常量
+g     = e^(−clamp(s, −0.9/τ, 60/D) · D)
+level = clamp(1 + (τ/D)·(1 − g), 0.5, 1 + τ/D)
+K     = level / (τ · g)
+B     = max(K − u, 2·√(K·s))                    u = (a_world · ê_R) / Vc_own
+η     = 2·K·s / (B + √(B² − 4·K·s))             取 η² − (K − u)·η + K·s = 0 较小的那个根;B 只是把它写成这个形式的中间量,下限 2·√(K·s) 让根总是存在
+```
+
+`s ≤ 0`(框在缩小)时直接取 `η = s`。结果被夹在 `[0, 20]`。τ 设为 0 时不撤销。这个公式按 30 Hz 的帧周期计算,不是按实际的帧间隔。
+
+**门控。** 每一帧先对照上一次拟合外推到这一帧时刻的预测值。偏差超过下面四个量的最大值时,这一帧被标记,不进入拟合:
+
+```
+max( 0.03,                        gate_min,ln 尺寸
+     1.0 × η × D,                 gate_grow × η × 帧周期
+     3 px / size,                 gate_px / 尺寸
+     1.1 × 丢帧不确定度 )         只在交付的帧数比应有的少时才有这一项
+```
+
+连续至少 4 帧被标记、偏差同号,并且互相一致(或者跳变之后仍按原来速率的 25% 到 175% 继续增长,另加每帧 0.02 的余量),而且距上一次台阶已满 0.3 s,才判定为框的尺寸跳了一个台阶(跟踪器换了框,或者框越过了目标的一部分),做一次**重锚定**:离得远时(`η × 0.4 s ≤ 0.15`)直接跳过 0.4 s 的沉降时间;离得近时把这一串帧放回拟合,并把更早的帧整体平移到新的尺寸水平上。
+
+不是台阶的情况分两种。偏差在拟合下方或者正负混杂(例如已经飞过目标,或者框不再增大)时,把这些帧放回拟合;其中连续两帧不增长并且都在拟合下方的,第 2 帧就放回,并记为“框已停止”,此后门控暂停,直到有一帧重新与拟合一致。偏差在拟合上方但不像台阶时(渐变,或者拟合已经过期),这些帧继续搁置,满 12 帧才放回。门控的这些阈值和帧数都是代码里的常量(`EtaSlopeConfig` 的结构体默认值、`EtaSlopeEstimator` 的类常量和函数里写死的数),不是节点参数。
+
+**跟踪器重初始化的标记。** 带 `reanchored` 标记的帧到达时,如果手头有一次拟合并且离得足够远(条件同上面的“离得远”),估计器进入同样的沉降跳过;跳过的帧不存,上一次的拟合继续外推。跳过结束后的第一次拟合要 7 帧,并且门控在这次拟合做成之前不动作。
+
+**丢帧。** 相邻两帧相隔达到 2.5 个帧周期,约 83 ms,就算一次中断。中断前后的帧不放在同一个拟合里。
+
+**外推到当前时刻。** 拟合给出的是最新一帧时刻的 η。控制拍上用的是把它推到当前时刻的值,规律是 `dη/dt = η² + u·η`,`u = (a_world · ê_R)/Vc_own`(`|Vc_own|` 不超过 1 m/s 时取 0)。下面的 `e0` 是最新拟合帧处的膨胀率,按同一个 `u` 撤销尺寸滤波之后得到的值:
+
+```
+dt = clamp(t − t_fit, 0, eta_carry_max)                     eta_carry_max 默认 0.5 s
+η(t) = e0 · g / (1 − e0 · (g − 1)/u)              u ≠ 0;g = e^(u·dt)
+η(t) = e0 / (1 − e0 · dt)                         u = 0
+```
+
+超过 `eta_carry_max` 之后外推的时间不再增长,η 冻结在 `eta_carry_max` 那一刻的值上;这时 §0.4.3 的距离判为过期。`t_go = 1/η`。
+
+**旧的 Kalman 滤波。** `EtaFilter` 是 `[ξ, η]` 的对数域 Kalman 滤波,预测用 `η̇ = η²`。每一帧被接受之后它仍然被更新,输入是最近 5 帧框宽(`size_x`)的中值除以焦距,只用宽,不是本节开头定义的几何平均尺寸。结果作为诊断量 `eta_legacy` 输出。只有 `leso.eta_estimator: kalman` 时它才被当作 η 使用。它的输出被夹在 `[0.25, 10]`,`leso.eta_q`、`leso.eta_sigma_frac`、`leso.eta_r_floor` 只对它起作用。
+
+**诊断量。** `LesoOutput` 里与它有关的量:`eta`(外推到当前的值)、`eta_meas`(最新一帧处的拟合值)、`eta_slope_raw`(撤销滤波之前的斜率)、`eta_window`、`eta_fit_sigma`(拟合的均方根残差)、`eta_fit_n`、`eta_fit_age`、`eta_gate_frames`、`eta_gate_reanchors`、`eta_gate_releases`、`eta_tracker_reinits`。
+
+#### 0.4.3 尺度无关距离
+
+`R_sf = Vc_own / η` 在 `LesoStack::updateRange` 里形成,每个控制拍运行一次。节点在观测器初始化之后才调用 `step`,所以发射隔离期里它不运行。
+
+**什么时候量测。** 下面四个条件同时成立时,这一拍记一次量测:
+
+- 不在发射隔离期内;
+- 拟合是新鲜的,即最新拟合帧距现在不超过 `leso.eta_carry_max`(0.5 s);
+- η 是有限数并且大于 0;
+- `Vc_own ≥ 6 m/s`。这个下限是 `LesoParams::vc_own_floor` 的结构体默认值,不是节点参数,yaml 里调不了:再低时 `R_sf` 是两个小量之比。
+
+η 来自 Kalman 滤波时(`leso.eta_estimator: kalman`),“新鲜”指的是那个滤波已经初始化。
+
+**平滑。** 原始的商 `R_raw = Vc_own / η` 噪声大,头几次拟合能差 2–4 倍,所以不直接使用。做法如下:
+
+```
+X(t) = ∫ max(Vc_own, 0) dt                       观测器初始化以来本机沿视线靠近的位移,每拍累加;Vc_own 为负或不是有限数时按 0 计
+量测拍:  把 R_raw + X(t) 存进一个 128 项的环
+R_sf    = max( 中位数 − X(t), 0 )
+          中位数取环里最近 range_window_s(0.6 s)内的样本;不足 5 个时直接用最新的一个;偶数个取中间两个的平均
+```
+
+目标没有径向运动时,`R + X` 是常数,所以中位数能剔掉离群值而不给接近引入滞后。目标自身有径向运动时,`R + X` 会漂移,中位数对这种漂移滞后半个窗。
+
+**拟合过期时。** 拟合超过 `eta_carry_max` 没有更新时,不再往环里存样本,但 `X(t)` 继续增长,于是 `R_sf` 按本机闭合速度继续推算,不需要单独的分支。
+
+**两个标志。** `range_valid` 在第一次量测时变成真,之后只有 `reset()` 能清除它;`range_measured` 说明这一拍的 `R_sf` 是否基于新鲜的拟合。
+
+用途,以及 `R_sf` 不是什么,见 [leso.md](leso.md) §2.4。
+
+#### 0.4.4 观测器
+
+方位和高低各有一个 `MultiRateLESO3`,状态是 `[x1, x2, x3] = [λ, λ̇, d̂]`。下面带数值的常量,除了 `innov_gate`(节点参数 `leso.innov_gate`,声明默认值 0.35 rad)之外,都不是节点参数。一部分是 `LesoChannelConfig` 的字段:`ω_o`、`d_max`、`x2` 的钳位、`x3` 的弛豫、断流的判据、噪声调速器的三个量、软复位的帧数。其余是 `visionUpdate` 里写死的字面量:复位的间隔、回推和外推的上限、新息门的 σ 和下限、帧间隔的钳位、`x3` 的衰减和每帧的跳变帽。
+
+**预测。** 每个控制拍做一步,已知输入是本机加速度在该通道法向上的投影:
+
+```
+x1 ← x1 + x2·dt
+x2 ← clamp(x2 + (x3 − b0·a_M⊥)·dt, ±3)
+x3 ← clamp(x3 + dx3·dt, ±d_max)                 dx3 = −x3/1.5,只在视觉年龄超过 1 s 之后;否则为 0
+把 {t0, dt, u = b0·a_M⊥, x0} 存进一个 64 拍的历史环
+```
+
+`dt` 由节点给出,夹在 1–50 ms。两个通道的投影用的是预测之前的视线基底。长时间丢帧时,`x3` 以 1.5 s 的时间常数衰减到 0。
+
+**校正。** 每一帧做一次,位置在量测的时刻:
+
+```
+入口      未初始化 → 复位到测量值;gap ≤ 0 → 丢弃这一帧;gap > 0.3 s → 复位到测量值
+          gap = 这一帧的时间戳 − 上一帧被接受的时间戳
+历元状态  在历史环里找到量测时刻所在的那一拍,从那一拍的开头(或同一拍里更早的一次校正点)按 Euler 推进到量测时刻
+          量测时刻早于历史环 → 二阶回推,回推量不超过 0.2 s
+          量测时刻晚于当前状态 → x1 按 x2 外推,不超过 0.05 s
+e         = wrap(λ_meas − x1(量测时刻))
+gate      = min( max(10·√(0.0015² + x2²·gap²), 0.05), innov_gate )  innov_gate = 0.35 rad
+拒帧      |e| > gate 时:连续被拒不满 3 帧,状态不动,这一帧算被拒
+          第 3 帧:在历元处复位为 (λ_meas, 0, 0),然后继续往下
+接受      gap > 0.067 s 时先做 x3 ← x3·e^(−gap/0.5)
+          gain_scale = clamp(0.02 / EMA(|e|), 0.15, 1)              EMA 的时间常数 0.5 s
+          T = clamp(gap, 0.005, 0.3);m = e^(−ω_o·T)
+          K = gain_scale · [ 1 − m³,  3·(1−m)²·(1+m)/(2T),  (1−m)³/T² ]
+          x1 ← x1 + K1·e
+          x2 ← clamp(clamp(x2 + K2·e, x2 ± 0.35), ±3)
+          x3 ← clamp(clamp(x3 + K3·e, x3 ± 1.5), ±d_max)
+回放      用历史环里存下的输入,把历元处的状态重新推进到当前时刻
+```
+
+三个增益把离散误差的全部特征值都放在 `m` 上,对任意帧间隔都稳定。新息门是 10 倍的 √(σ² + (x2·gap)²):σ 取 0.0015 rad,后一项是按原始间隔预测的 `x2` 漂移。下限 0.05 rad,上限 `innov_gate`。噪声调速器在新息变大时把增益降到最低 0.15 倍。每帧的跳变帽限制 `x2` 每帧最多变 0.35 rad/s,`x3` 最多变 1.5 rad/s²。
+
+**前置滤波。** 量测角先进一个 5 点的 Hampel 滤波:与窗内中位数的偏差超过 `max(3.5 × 1.4826 × MAD, 0.03 rad)` 时用中位数代替,否则直通。复位后的前 4 帧不滤波,因为窗口还没有填满。每个通道吃自己那一路经过这个滤波的角。一帧只要被任一通道拒绝,这一帧就算被拒;另一个通道已经做过的更新保留。
+
+**发射隔离期。** `leso.quarantine_s`(剖面 2.5 s)是任务起点之后的一段时间。这段时间里 `visionUpdate` 只记下视线角,不更新两个角度通道,也不做 Hampel 滤波,只把框的宽高交给膨胀率估计器。这样隔离期结束时拟合不必从头开始:估计器已经吃过隔离期里的帧,它只保留最近 1.7 s 的帧。隔离期里两个通道还没有接受过任何一帧,观测器算作未初始化,节点不调用 `step`,`LesoInput` 保持未激活,控制器走 leso.md §3.2 时间线里的隔离期横向律。`quarantine_s` 为 0 时没有隔离期。
+
+**复位。** 任务开始时节点调用 `reset(t, from_rest)`,`from_rest` 在地面发射和静止起步时为真。它重建两个通道和两个 η 估计器,清空距离和全部窗口。`from_rest` 为真的唯一作用是把方位通道权限的两个下限换成 `leso.ground_launch_att_floor_az` 和 `leso.ground_launch_atten_floor_az`,直到下一次复位。这两个下限只作用于方位通道。剖面里它们都是 1.0,所以从静止起飞时方位通道的权限斜坡和近距衰减都不起作用,只剩断流衰减;高低通道不吃这两个下限,仍然走它自己的权限斜坡(§0.4.5 的 `att_el`)。
+
+**`d̂` 的去向。** `x3` 让 `λ̇` 的估计不带偏,它不直接进指令:`leso.d_ff_gain` 的默认值和剖面值都是 0,尺度无关 APN 偏置 `leso.apn_kr` 在剖面里也是 0。
+
+#### 0.4.5 通道指令律
+
+两个通道用同一个函数 `LesoStack::channelCmd`,输入是观测器的 `λ̇` 和 `d̂`、η、`b0`、`Vc_own`,以及一个因子。
+
+```
+x2_f   = EMA(x2, x2_ctrl_tau)                                控制侧的 λ̇
+|x2_f| < x2_deadband 时 x2_f = 0
+N_eff  = N − (N − N_low)·clamp( (|x2_f| − N_ldot_lo) / (N_ldot_hi − N_ldot_lo), 0, 1 )
+Vc_pn  = max(Vc_own, 6)                                      6 是 vc_own_floor,§0.4.3 已说明
+a_pn   = N_eff · Vc_pn · x2_f
+a_dff  = b0 > b0_ff_gate ? clamp(d_ff_gain · d̂ / b0, ±a_ff_max) : 0          默认关闭
+a_sm   = k_nl · tanh(x2_f / delta_nl)                        平滑滑模项
+a      = clamp( (a_pn + a_dff + a_sm) · scale, ±a_lat_max )
+         方位通道 scale = cos(el);az_zenith_cos2 为 true 时是 cos²(el)。高低通道 scale = 1
+a_az   = a · att                                             方位通道
+a_el   = a · att_el                                          高低通道
+```
+
+剖面下 `N` 从 5.0 在 `|λ̇|` 的 0.4–1.0 rad/s 之间降到 `N_low = 4.0`,`a_lat_max` 是 18 m/s²,`az_zenith_cos2` 是 false。
+
+**钳位与因子的顺序。** 方位通道的指令是水平的法向指令,视线仰角越大,同样的本机横向加速度对应的视线角速度越大,所以要乘一个 `cos(el)`。这个因子在钳位之内:上限是 `a_lat_max` 本身,与仰角无关;不饱和时指令等于需求乘 `cos(el)`。2026-12-21 之前钳位在因子之前,仰角 60° 时上限只剩 9 m/s²。高低通道的指令是沿 `ê_el` 的法向指令,不加因子,它的垂直分量是 `a_el·cos(el)`。
+
+**权限衰减。** 钳位之后再乘三个系数:
+
+```
+η_ema      ← η_ema + clamp(dt / att_eta_tau, 0, 1)·(η − η_ema)
+att_far    = 0.15 + 0.85·clamp(η_ema / att_eta_on, 0, 1)                  远处权限小
+att_stale  = e^( −max(视觉年龄 − stale_taper_s, 0) / 1.0 )                断流之后衰减;1.0 s 是结构体默认值
+att_eta_az = η > eta_atten_lo ?
+               clamp( (eta_atten_hi − η) / (eta_atten_hi − eta_atten_lo), max(atten_floor, floor_close), 1 ) : 1
+att        = att_eta_az · att_stale · max(att_far, floor_far)             方位通道
+att_el     = att_stale · att_far                                          高低通道
+```
+
+- `att_far` 是权限斜坡:远处 η 小,指令的权限只有 0.15,随 η 的 EMA 升到 1。这样限制的理由是发射和翻滚段的检测最不可靠,导引还没有稳定时就给满权限,姿态会来回猛打;η 先经过 EMA 再进斜坡,是为了让这个门稳定。
+- `att_stale` 在视觉断流 1.5 s 之后按 1 s 的时间常数衰减。
+- `att_eta_az` 是近距衰减,只作用于方位通道:η 在 1–3 之间线性降到 `atten_floor`(0.4)。
+- `floor_far` 和 `floor_close` 一般是 0.15 和 0.4;从静止起飞时换成 §0.4.4 说的两个下限。近距衰减的下限取 `atten_floor` 与 `floor_close` 的较大者,所以 `leso.ground_launch_atten_floor_az` 只能把下限往上提。
+
+**另外两个可选的项。** 尺度无关 APN 偏置在 `apn_kr > 0` 且 `η_ema ≥ sft_eta_on`(`sft_eta_on` 同时是它的门限)时加上 `clamp(0.5·N_eff·apn_kr·R̂·d_eff, ±apn_a_max)`,其中 `R̂ = Vc_pn/η`,`d_eff = clamp(d̂ − 2η·x2_f, ±4)`。剖面里 `apn_kr` 是 0。尺度无关终端减速(SFT)在 `sft_enable` 为真、`η_ema ≥ sft_eta_on`、并且 `R_sf` 进入过 `sft_range_on` 之后接替轴向律,剖面里也是关的。
+
+#### 0.4.6 控制器集成
+
+后端通过 `LesoInput` 这个结构进入 `AdvancedHybridController::compute_control`。它默认构造时是未激活的,这时控制器走原来的路径,与 `imm_ukf` 后端逐位相同。
+
+**`LesoInput` 的内容。** 节点在每个控制拍上填写:
+
+| 字段 | 来源与含义 |
+|---|---|
+| `backend` | 节点运行的是 `leso` 后端。控制器里读作 `scale_free` |
+| `active` | 观测器的输出有效:隔离期已过,并且之后已有至少一帧被两个通道接受 |
+| `a_az`、`a_el` | 两个通道的指令(§0.4.5) |
+| `lam_el` | 观测器的视线仰角 |
+| `vc_own` | 本机闭合速度 |
+| `range_valid` | 上一拍的 `range_valid` |
+| `pn_n` | `leso.N`,隔离期里旧横向律用它,接管时增益不跳变 |
+| `vertical_pn` | `leso.vertical_pn` 为真,并且最近一帧在 0.3 s 内被两个通道接受 |
+| `el_along_los`、`a_el_max` | `leso.el_along_los`;沿视线分量的上限取 `leso.a_lat_max` |
+| `el_term_max` | `leso.el_term_max`,附加垂直项的上限 |
+| `yaw_rate_ff` | 方位通道的 `λ̇` 乘 `leso.yaw_ff_gain`,经 `yaw_ff_tau` 的 EMA,再夹到 `±yaw_ff_max` |
+| `sft_active`、`a_R_tau` | 尺度无关终端减速的状态与轴向指令 |
+
+**距离的两个导出量。** 控制器里由 `range_valid` 导出两个量,它们决定所有距离键控的门:
+
+```
+range_known = 后端不是 leso,或者 leso.range_valid
+r_gate      = range_known ? |r| : ∞
+```
+
+`r` 是控制器收到的相对矢量,在控制器的参数表里叫 `r_est`。`leso` 后端上它就是 §0.4.7 表里的 `r_guid`,即观测器方位乘 `R_sf`,不是 IMM-UKF 的估计。
+
+距离未知时 `r_gate` 是无穷大,每个距离门都不动作,相当于目标在很远的地方。节点交进来的相对矢量在距离未知时幅值是 1e4,但各个门读的是 `range_known` 这个标志,不是幅值。
+
+**横向。** 观测器接管后,横向指令是 `att_lat · att_bank · a_az`,沿视线水平方向的法向。`att_bank` 按机体坡度衰减横向权限(`a_lat_bank_start_deg` / `a_lat_bank_end_deg`,剖面 45/60),`att_lat` 按低头俯仰衰减(`a_lat_tilt_start_deg` / `a_lat_tilt_end_deg`,65/85)。原来的比例导引、几何 APN 和近距横向衰减都不再运行:几何 APN 重建的目标横向加速度,观测器的 `x3` 也重建了,两者同时运行会重复计入。观测性抖振在 `leso` 后端关闭。观测器没有接管时(隔离期),横向走原来的比例导引律;地面发射用它的从静止起步形式:导航比取 `leso.N`,速度取 `min(v_des, max(v_pn_ref, 本机沿视线的水平速度))`,并受 `launch.lateral_rate_max`、`launch.los_rate_tau`、`launch.yaw_rate_max` 三个设置的约束。
+
+**轴向速度律。** 以下各条按顺序作用于 `v_des_eff`,它的初值是 `controller.v_des`:
+
+| 顺序 | 律 | 公式与条件 | 剖面值 |
+|---|---|---|---|
+| 1 | 转弯半径限速 | `min(v_des_eff, factor·√(g·tan(倾角帽)·R_ema))`,只在距离已知时。`R_ema` 是距离的 EMA,时间常数 `range_smooth_tc`;倾角帽在 `R_ema < terminal_tilt_range` 时取终端值 | factor 0.5,倾角 65° / 68°,30 m,EMA 0.3 s |
+| 1′ | 隔离封顶 | 距离未知时 `min(v_des_eff, quarantine_speed_ceiling)` 代替上一条 | 18 m/s |
+| 2 | 图像限速 | `min(v_des_eff, max(visual_speed_floor, visual_speed_slope·R))`,只在距离已知时。`R` 是没有平滑的距离 | 斜率 1.4554 (m/s)/m,地板 11 m/s |
+| 3 | 终端速度地板 | `R ≤ terminal_speed_range` 且 \|λ̇\| ≤ `terminal_speed_los_rate_threshold` 时 `v_des_eff` 不低于 `terminal_speed_floor`,也不超过 `v_des` | 34 m,0.6 rad/s,12 m/s |
+| 4 | 垂直到达轴向限速 | `R < terminal_arrival_range`、\|dz\| > 0.5 m 且 `r_xy > 0.5 m` 时 `v_des_eff = max(min(v_des_eff, cap), arrival_axial_floor)`,`cap = arrival_axial_margin · max(\|v_z\|, 2)·r_xy/\|dz\|`。裕度为 0 时关闭 | 35 m,裕度 1.15,下限 4 m/s |
+
+第 3 条里的 `λ̇` 是节点对实测视线方位率的 EMA,不是观测器的 `x2`。第 4 条还要求 `terminal_arrival_margin` 和 `terminal_arrival_range` 都大于 0。它的意思是:闭合速度不要超过“按现在实现的爬升率,能在到达之前把高度差爬完”的那个值。视线平缓时 `r_xy/|dz|` 很大,它不起作用。
+
+速度需求变成加速度指令:`a_fwd = K_fwd·(v_des_eff − v_fwd)`,带死区 `axial_deadband` 和速率限幅 `axial_jerk_max`,沿视线的水平方向。`v_fwd` 是本机速度在光轴方位上的投影,但有下限,分三档:隔离期里不低于 `0.88·v_des_eff`;之后,旧横向律里按几何 APN 重建的目标横向加速度的 EMA(`atp_ema_`)的绝对值超过 0.5 m/s² 时仍然是 0.88,否则横向运动的目标(`v_⊥ > 1 m/s`)取 0.82,其余取 0.8。`atp_ema_` 只在旧横向律里更新,观测器接管之后就冻结在隔离期结束时的值;隔离期里没有距离,它只剩 `2·λ̇·v_fwd` 和本机侧向加速度两项,这里的 `v_fwd` 是没有下限的那个。高于下限的刹车不受这个下限影响。目标轴向速度前馈需要估计器的相对速度,在 `leso` 后端关闭。
+
+按剖面的值,转弯半径限速是 `2.29·√R`(30 m 以外)和 `2.46·√R`(30 m 以内):100 m 处 22.9 m/s,54 m 处 16.9 m/s,34 m 处 13.4 m/s。`v_des` 是 40 时它在约 300 m 以内都起作用;仿真的 20 m/s 从 76 m 以内起作用。图像限速是 1.4554·R,地板 11 m/s,它在 2.9 m 以外都高于转弯半径限速,所以按剖面的值它不起作用,是留给转弯半径系数调大时的第二道限速。34 m 以内只要 \|λ̇\| 不超过 0.6 rad/s,速度需求被终端速度地板托在 12 m/s。
+
+**垂直。** `leso.vertical_pn` 为真时,高低通道就是垂直律,原来的级联高度跟踪不飞,只保持状态以便交回:
+
+```
+陡仰角爬升下限   目标在上方(dz > 0)且 λ_el ≥ vertical_floor_el_deg 时,a_el < 0 的指令取 0
+速率限幅         (`el_along_los` 为真时)a_el 的变化率不超过 a_z_slew / max(cos(λ_el), 0.5),垂直部分与沿视线分量用同一个限幅后的 a_el
+a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速率限幅
+沿视线分量       a_along = clamp(−a_el · sin(λ_el), ±a_lat_max),加在水平指令上,沿视线的水平方向,向前为正
+```
+
+`el_along_los` 为假时没有 a_el 那一级速率限幅,只剩 `a_z` 的。
+
+一条沿 `ê_el` 的法向指令分解成垂直部分 `a_el·cos(el)` 和沿视线部分 `−a_el·sin(el)`:目标在上方时,向上的法向指令同时是一份沿视线的刹车。沿视线分量向后的那一半在低头俯仰(机头向下)超过约 49° 时被扣住不发,迟滞回线是 sin(俯仰) 的 0.75 / 0.70,约 48.6° / 44.4°;抬头时不触发这道门;它实际能发出多少还受云台窗口下限的约束(本节末尾)。
+
+爬升下限解决的失效是:目标在头顶附近绕行时,视线的角速度会短时间变负,高低通道的指令顶到 `-a_lat_max`,而载具还在目标下方 10–30 m,于是爬升衰减,到靶时偏低。
+
+`vertical_pn` 为假时垂直律是原来的级联高度跟踪:高度差乘 `K_dz` 得到爬升率需求,再乘 `K_az` 得到 `a_z`。观测器还没有输出时(隔离期)只有级联。参数为假、或者最近一帧已经超过 0.3 s 没有被接受时,级联之外高低通道还在终端段(`R < terminal_tilt_range`)内作为一个附加项加进 `a_z`,上限是 `el_term_max`,按 `(terminal_tilt_range − R)/terminal_tilt_range` 斜坡引入。
+
+**推力矢量与油门。** 水平指令加上沿视线分量得到水平加速度,与 `a_z + g` 一起构成推力方向。倾角帽在 `R < terminal_tilt_range` 时从 65° 放宽到 68°。云台窗口下限 `gimbal_window_min_deg`(20°)限制抬头的程度,使目标留在画面下沿以上,这也限制了抬头刹车能发出多少。油门取自实际的姿态:`clamp((a_z + g)/cos(实际倾角), 2, 50)`。尾段里还有几样两个后端共用、本文不展开的机制:目标贴到画面上沿或下沿时对 `a_z` 的重新居中覆盖(最多 8 m/s²,只改油门)、深俯仰时的推力方位预算、姿态参考的 EMA 与限速。
+
+**航向。** `ω_z += K_yaw·(方位误差)`。`leso.yaw_ff_gain` 大于 0 时再加上成形后的 `λ̇_az` 前馈;剖面里增益是 0,航向是纯比例的。`controller.max_yaw_rate` 限制航向速率。
+
+**输出。** 推力和三轴机体角速率,经 `apm_bridge` 送到飞控。这段尾段与 `imm_ukf` 后端共用。
+
+#### 0.4.7 节点集成
+
+**后端的选择。** `guidance.backend` 取 `leso` 或 `imm_ukf`,其他值节点拒绝启动。`[LESO-CFG]` 日志行在两个后端上都会打印。
+
+**导引状态块。** 控制定时器里 `[guidance-state:begin]` 到 `[guidance-state:end]` 之间的代码决定导引读到的目标相对状态。`leso` 后端上:
+
+| 量 | 观测器有效时 | 观测器没有输出时(隔离期) |
+|---|---|---|
+| 方位和高低 | 观测器两个通道的状态,即上一拍的值 | 最近一帧的实测视线角,按实测角率外推到当前 |
+| 距离 | 上一拍的 `R_sf`;`range_valid` 为假时取 `leso::kRangeUnknown`(1e4) | 同左,即 1e4 |
+| 相对速度 | 0 | 0 |
+| 闭合速度 | `max(上一拍的 Vc_own, 0)`,用来给捕获后的刹车播种 | 同左 |
+
+这个块之后的部分不再读 IMM-UKF 的相对位置和速度。
+
+**`step` 的调用。** 节点先算 `Vc_own = own_vel · ê_R(上一拍的 λ_az, λ_el)`,再调用 `leso_.step(t, dt, a_world, v_des, Vc_own)`。任务里的第一次 `step` 没有上一拍,这时用当拍导引读到的方位,也就是实测视线。`dt` 夹在 1–50 ms。观测器初始化之后才调用。
+
+**捕获与终端。** 捕获在下面三种情况之一下锁定,前提是本次任务已经有过视觉帧,并且导引缓存有效:距离小于 `controller.capture_range`(0.5 m);视线方位偏离光轴超过 90°,并且最近一次有框时的距离小于 12 m;距离比视觉确认过的最小距离又远出 8 m 以上,而那个最小距离小于 15 m。`R_sf` 在擦过目标时会跳变,所以 `leso` 后端上第三种情况有两道保护:
+
+- 穿越检测不用像素门限。框在 1 s 内长到 1.8 倍以上时(`terminal_vision_range_grown`),把当时的距离记为已经到达过的最小距离;
+- “距离又变远”要持续 0.4 s 才算数(`reopen_persisted`),否则擦过时 `R_sf` 的短时跳变会让任务提前 0.3–0.4 s 结束。
+
+捕获之后载具刹车到悬停。末段没有框时(`last_good_range < 12 m`)先保持最后的指令 1.5 s,再把推力轴转回竖直。
+
+**调试数组。** `leso.debug_topic` 不为空时,节点在每个控制拍上发布 90 个值的数组。剖面没有设这个键,声明默认值是空,也就是不发布;仿真任务脚本写 `/fpv/leso/debug`。各段的含义:
+
+| 下标 | 内容 |
+|---|---|
+| 0 | 时间,IMU 时钟 |
+| 1–26 | 观测器输出:`λ_az`、`λ_el`、`x2_az`、`d_az`、`x2_el`、`d_el`、控制侧的两个 `x2_f`、`η`、`η_ema`、`b0`、`a_az`、`a_el`、`att`、SFT 标志、`a_R_tau`、`Vc_own`、`R_sf`、两个新息、两个增益系数、喂进去的角及其时间戳和接受标志 |
+| 27–30 | 最近的实测视线角、它的时间戳、传输时延 |
+| 31–33 | 交给控制器的相对矢量 `r_guid` |
+| 34–40 | IMM-UKF 的速度、加速度和宽度状态,只作对照 |
+| 41–49 | 本机速度、`a_world`、陀螺 |
+| 50–64 | 视线角率的 EMA、有没有框、框尺寸、导引读到的距离和方位、光轴方位与误差、光轴高低角、姿态、`v_z`、轴向速度、任务时间 |
+| 65–68 | 指令:推力和三轴角速率 |
+| 69–73 | 控制器的诊断量:`a_fwd`、`v_des_eff`、钳位前后的前倾角、超出云台窗口的量 |
+| 74–89 | η 的诊断量(§0.4.2)、`R_raw`、`t_go`、`range_valid`、`range_measured`、方位的来源、拟合是否存在 |
+
+观测器没有输出之前,1–26 和 74–89 里的大部分是 NaN。
+
+**`[LESO-CFG]` 日志行。** 节点加载参数时打印全部 `leso.*` 的主要值、η 估计器的配置、速度律的四个值(`Rwin`、`launchV`、`termR`、`imgSlope`)和地面发射隔离期的五个设置。核对一次飞行实际生效的参数时看这一行。
+
+**任务脚本写入的参数。** 仿真任务脚本 `airsim_intercept_mission.py` 不调参,只写仿真自己的值:相机(`camera.width_px`、`height_px`、`fov_deg`,并去掉 `camera.intrinsics`)、`imu_bias`(全 0)和 `controller.v_des`(来自 `--guidance-speed`,默认 20)。`leso` 后端上另写 `leso.debug_topic` 和 `leso.aim_drop_m`(0.20),脚本的悬停交接场景再写 `controller.standing_start`。它不写 `estimation.w_guess` 和 `estimation.freeze_width`,这两个键只在 `imm_ukf` 后端上被写。
+
+### 0.5 参数全表
+
+第一张表(`leso.*`)按节点声明参数的顺序排列;第二张按命名空间和作用分组。“剖面值”一栏与“声明默认”一栏不同的行,就是 yaml 实际改过的键。“—(用默认 x)”表示 yaml 没有设这个键,运行时用的是节点的声明默认值。
+
+**`leso.*` 全部参数(53 个)。**
+
+| 参数 | 剖面值 | 声明默认 | 用途 |
+|---|---|---|---|
+| `leso.wo` | 8.0 | 15.0 | 观测器带宽 ω_o (rad/s);节点只接受 [4, 22]。ω_o × 量测时延保持在约 0.7–1 以下 |
+| `leso.N` | 5.0 | 5.5 | 导航比 N:PN 项 = N·Vc_own·λ̇ |
+| `leso.N_low` | 4.0 | 4.5 | \|λ̇\| 大时 N 调度到的下限 |
+| `leso.N_ldot_lo` | —(用默认 0.4) | 0.4 | \|λ̇\| 调度窗起点 (rad/s):\|λ̇\| ≤ 它时 N_eff = N |
+| `leso.N_ldot_hi` | —(用默认 1.0) | 1.0 | \|λ̇\| 调度窗终点 (rad/s):\|λ̇\| ≥ 它时 N_eff = N_low |
+| `leso.k_nl` | —(用默认 0.5) | 0.5 | 平滑滑模项增益 (m/s²):a_sm = k_nl·tanh(x2_f/δ) |
+| `leso.delta_nl` | —(用默认 0.05) | 0.05 | tanh 的宽度 δ (rad/s) |
+| `leso.d_ff_gain` | 0.0 | 0.0 | d̂ 前馈增益;0 = 关(默认与剖面都关) |
+| `leso.b0_ff_gate` | —(用默认 0.10) | 0.10 | d̂ 前馈只在 b0 大于此值时接入 (1/m) |
+| `leso.a_ff_max` | —(用默认 4.0) | 4.0 | d̂ 前馈的加速度钳位 (m/s²) |
+| `leso.a_lat_max` | 18.0 | 12.0 | 通道指令钳位 (m/s²):方位通道 = 水平指令(因子 cos(el) 在钳位之内),高低通道 = 沿 ê_el 的法向指令 |
+| `leso.eta_gain_cap` | 2.5 | 2.5 | 未使用:节点加载,`leso_guidance.h` 从不读 |
+| `leso.eta_atten_lo` | —(用默认 1.0) | 1.0 | η 键近距衰减窗起点 (1/s):η 超过它,方位权限开始衰减 |
+| `leso.eta_atten_hi` | —(用默认 3.0) | 3.0 | η 键近距衰减窗终点 (1/s):η 到它,方位权限降到下限 |
+| `leso.atten_floor` | 0.4 | 0.4 | η 键近距衰减的权限下限 (0..1) |
+| `leso.ground_launch_att_floor_az` | 1.0 | 1.0 | 从静止起飞(地面发射,或悬停交接的静止起步)时方位权限斜坡的起点,代替 0.15;1 = 无斜坡 |
+| `leso.ground_launch_atten_floor_az` | 1.0 | 0.7 | 同上情形下 η 键近距衰减的下限:与 atten_floor 取较大者(只能往上提);1 = 不衰减 |
+| `leso.az_zenith_cos2` | false | true | 方位通道的因子:false = cos(el)(运动学单因子),true = cos²(el)(天顶守卫) |
+| `leso.x2_deadband` | 0.004 | 0.015 | 控制侧 λ̇ 的死区 (rad/s) |
+| `leso.x2_ctrl_tau` | 0.08 | 0.02 | 控制侧 λ̇ 的 EMA 时间常数 (s) |
+| `leso.d_max` | —(用默认 15.0) | 15.0 | d̂(x3) 的钳位 (rad/s²) |
+| `leso.innov_gate` | —(用默认 0.35) | 0.35 | 新息门的上限 (rad) |
+| `leso.eta_q` | 0.01 | 0.02 | 旧尺寸 Kalman 滤波的过程噪声(只在 eta_estimator 为 kalman 时起作用) |
+| `leso.eta_sigma_frac` | 0.15 | 0.0 | 旧尺寸 Kalman 滤波的乘性噪声(同上) |
+| `leso.eta_r_floor` | 0.01 | 0.01 | 旧尺寸 Kalman 滤波的量测方差下限(同上) |
+| `leso.quarantine_s` | 2.5 | 0.0 | 发射隔离期 (s):任务起点后这段时间内帧照收,但观测器的角度通道不更新、距离不量测;0 = 关 |
+| `leso.stale_taper_s` | —(用默认 1.5) | 1.5 | 视觉断流多久之后权限开始衰减 (s) |
+| `leso.att_eta_on` | 0.5 | 0.5 | 权限斜坡:η 的 EMA 到此值 (1/s) 权限升到 1 |
+| `leso.att_eta_tau` | 0.5 | 0.5 | 权限斜坡所用 η EMA 的时间常数 (s) |
+| `leso.el_term_max` | 3.0 | 3.0 | 高低通道附加垂直项的上限 (m/s²),只在 LesoInput.vertical_pn 为假时使用(参数为假,或最近一帧超过 0.3 s 未被接受) |
+| `leso.yaw_ff_gain` | 0.0 | 1.0 | 航向指令的视线方位率前馈增益;0 = 关(剖面关,航向纯比例) |
+| `leso.yaw_ff_tau` | 0.05 | 0.2 | 该前馈的 EMA 时间常数 (s) |
+| `leso.yaw_ff_max` | 0.5 | 3.0 | 该前馈的限幅 (rad/s) |
+| `leso.debug_topic` | —(用默认 "") | "" | 调试数组(90 个值)的发布话题;空 = 不发布。仿真任务脚本写 `/fpv/leso/debug` |
+| `leso.eta_estimator` | —(用默认 "slope") | "slope" | η 估计器:`"slope"` = 框尺寸斜率拟合(本文);`"kalman"` = 旧的尺寸 Kalman 滤波 |
+| `leso.range_window_s` | 0.6 | 0.6 | 尺度无关距离的鲁棒平滑窗 (s);0 = 用原始商 |
+| `leso.eta_window_min` | —(用默认 0.3) | 0.3 | η 拟合的最短窗 (s) |
+| `leso.eta_window_max` | —(用默认 1.5) | 1.5 | η 拟合的最长窗 (s) |
+| `leso.eta_window_gain` | —(用默认 0.4) | 0.4 | 窗长 = clamp(gain/η, min, max) 里的 gain (s):窗内 ln(尺寸) 约变化这么多 |
+| `leso.eta_reject_sigma` | —(用默认 3.0) | 3.0 | 拟合稳健剔除的 σ 数;0 = 不剔除 |
+| `leso.eta_carry_max` | —(用默认 0.5) | 0.5 | 拟合最多外推多久 (s);拟合比它旧时不再量测距离,距离按本机闭合速度推算 |
+| `leso.eta_size_tau` | —(用默认 0.10) | 0.10 | 被撤销的跟踪器框尺寸滤波的时间常数 (s);0 = 不撤销 |
+| `leso.sft_enable` | false | false | 尺度无关终端减速(SFT)总开关 |
+| `leso.sft_eta_on` | —(用默认 0.55) | 0.55 | SFT 触发的 η EMA 门限 (1/s);尺度无关 APN 偏置也以它为门 |
+| `leso.sft_a_brk` | —(用默认 4.0) | 4.0 | SFT 的设计减速度 (m/s²) |
+| `leso.sft_range_on` | 35.0 | 35.0 | SFT 的距离门 (m):平滑后的尺度无关距离进入此值之内,终端减速才可能触发;0 = 终端减速永不触发 |
+| `leso.vertical_pn` | true | true | true:垂直律 = 高低通道 PN;false:级联高度跟踪(控制器的 K_dz_* / K_az) |
+| `leso.el_along_los` | true | false | true:高低通道指令另带沿视线分量 −a_el·sin(el),上限 a_lat_max |
+| `leso.aim_drop_m` | 0.1 | 0.0 | 瞄准点在框中心下方多少米(按尺度无关距离折算;与目标有关) |
+| `leso.sft_k_ax` | —(用默认 1.5) | 1.5 | SFT 轴向速度环增益 |
+| `leso.sft_a_ax_max` | —(用默认 8.0) | 8.0 | SFT 轴向加速度钳位 (m/s²) |
+| `leso.apn_kr` | 0.0 | 0.5 | 尺度无关 APN 偏置的增益 kR;0 = 关(剖面关) |
+| `leso.apn_a_max` | —(用默认 3.0) | 3.0 | APN 偏置的钳位 (m/s²) |
+
+**`leso.*` 之外、与 `leso` 路径有关的参数(含几个它不读的对照项)。**
+
+| 参数 | 剖面值 | 声明默认 | 用途 |
+|---|---|---|---|
+| `guidance.backend` | "leso" | "imm_ukf" | 导引后端:`"leso"`(本文)或 `"imm_ukf"` |
+| `control.rate` | 100.0 | 100.0 | 控制环速率 (Hz):观测器预测与导引都在这一拍上运行 |
+| `camera.use_gimbal` | true | false | 相机是否装在云台上(位姿来自 /fpv/gimbal) |
+| `controller.v_des` | 40.0 | 15.0 | 巡航闭合速度上限 (m/s),也是终端速度地板的上界(仿真里任务脚本按 `--guidance-speed` 写入) |
+| `controller.quarantine_speed_ceiling` | 18.0 | 18.0 | 尚无尺度无关距离时的闭合速度封顶 (m/s),不超过 v_des;0 = 无 |
+| `controller.turn_radius_cap_factor` | 0.5 | 0.8 | 转弯半径限速的系数:限速 = 系数·√(g·tan(倾角帽)·距离),节点夹到 [0.3, 1.0] |
+| `controller.range_smooth_tc` | 0.3 | 0.3 | 转弯半径限速所用距离的 EMA 时间常数 (s);0 = 关 |
+| `controller.terminal_tilt_range` | 30.0 | 15.0 | 终端段的距离 (m):小于它,倾角帽与转弯半径限速改用 max_tilt_terminal_deg |
+| `controller.visual_speed_slope` | 1.4554137179594566 | 0.0 | 图像限速的斜率 ((m/s)/m):限速 = max(地板, 斜率 × 尺度无关距离);0 = 关 |
+| `controller.visual_speed_gain` | 0.0 | 0.0 | 同一限速的逐像素形式 (px·m/s):imm_ukf 后端专用,leso 后端不读(>0 时告警) |
+| `controller.visual_speed_floor` | 11.0 | 0.0 | 图像限速的地板 (m/s) |
+| `controller.terminal_speed_floor` | 12.0 | 0.0 | 终端速度地板 (m/s);0 = 关 |
+| `controller.terminal_speed_range` | 34.0 | 34.0 | 终端速度地板生效的距离 (m),代替像素门限;0 = 地板永不生效 |
+| `controller.terminal_speed_bbox_threshold` | 40.0 | 120.0 | 地板所需的框尺寸 (px):imm_ukf 后端专用,leso 后端不读 |
+| `controller.terminal_speed_los_rate_threshold` | 0.6 | 0.05 | 地板生效所要求的 \|λ̇\| 上限 (rad/s) |
+| `controller.arrival_axial_margin` | 1.15 | 1.15 | 垂直到达轴向限速的裕度:闭合速度 ≤ 裕度·max(\|v_z\|, 2)·r_xy/\|dz\|;0 = 关 |
+| `controller.arrival_axial_floor` | 4.0 | 4.0 | 该限速的下限 (m/s) |
+| `controller.terminal_arrival_margin` | 1.4 | 0.0 | 垂直到达律的裕度:\|v_z\| ≥ 裕度·\|dz\|/t_go(级联垂直通道用,垂直 PN 接管时不飞);0 = 关,同时关掉轴向限速 |
+| `controller.terminal_arrival_range` | 35.0 | 0.0 | 到达律的生效半径 (m);轴向限速也以它为门 |
+| `controller.vertical_floor_el_deg` | 55.0 | 0.0 | 陡仰角爬升下限:目标在上方且视线仰角 ≥ 此值时,高低通道不得指令下降;0 = 关 |
+| `controller.K_fwd` | 1.5 | 2.0 | 轴向增益:a_fwd = K_fwd·(v_des_eff − v_fwd) |
+| `controller.axial_deadband` | 0.05 | 1.5 | 轴向死区 (m/s) |
+| `controller.axial_jerk_max` | 12.0 | 15.0 | 轴向加速度指令的速率限幅 (m/s³) |
+| `controller.a_z_slew` | 20.0 | 20.0 | 垂直加速度指令的速率限幅 (m/s³),也是 a_el 速率限幅的来源;≤ 0 = 不限 |
+| `controller.a_lat_bank_start_deg` | 45.0 | 20.0 | 横向权限按坡度衰减:start 以下全权限,end 以上为零(45/60 是仿真验证值;真机验证值 20/45) |
+| `controller.a_lat_bank_end_deg` | 60.0 | 45.0 | 同上,end |
+| `controller.a_lat_tilt_start_deg` | 65.0 | 65.0 | 横向权限按低头俯仰衰减:start 以下全权限,end 以上为零 |
+| `controller.a_lat_tilt_end_deg` | 85.0 | 85.0 | 同上,end |
+| `controller.capture_range` | 0.5 | 2.0 | 捕获判定的距离 (m):导引读到的距离小于它,是三个捕获条件之一 |
+| `controller.max_yaw_rate` | 0.15 | 0.0 | 航向速率上限 (rad/s);0 = 只受 physics.max_body_rate 限制 |
+| `controller.gimbal_window_min_deg` | 20.0 | 0.0 | 单轴云台的 MISSION 窗口下限:抬头(轴向刹车)受限,使目标留在画面下沿以上;0 = 关 |
+| `controller.gimbal_window_keep_frac` | 0.5 | 0.5 | 窗口计算保留的半视场比例 |
+| `controller.dither_amp` | 0.1 | 0.8 | 观测性抖振幅值 (m/s²):leso 后端不运行 |
+| `controller.target_axial_feedforward_limit` | 3.0 | 0.0 | 目标轴向速度前馈的限幅 (m/s):imm_ukf 后端专用 |
+| `controller.use_imu_axial_speed` | true | false | true:轴向律读 IMU 积分的本机速度在相机光轴方位上的投影;false:读本机沿视线的闭合速度(观测器上一拍的 Vc_own,下限 0;imm_ukf 后端上才是估计器的闭合速度) |
+| `controller.ground_launch_pn` | true | true | 从静止起飞(地面发射,或悬停交接的静止起步)时启用从静止起步的导引律:观测器隔离期里的横向律用观测器的 N 和本机闭合速度;地面发射另接入 launch.* 的五个设置,静止起步另接入它自己的爬升界;false = 原来的律 |
+| `controller.v_pn_ref` | 12.0 | 12.0 | m/s,比例导引的参考速度,不超过 v_des;leso 后端上只有隔离期里的旧横向律读它 |
+| `controller.standing_start` | false | false | 悬停交接的静止起步(只在 leso 后端、且不是地面发射时生效;从静止起步的导引律还要求 controller.ground_launch_pn 为真) |
+| `controller.standing_start_climb_margin` | 2.5 | 2.5 | 静止起步的爬升界:\|v_z\| ≤ margin × 碰撞航线爬升率,代替地面发射的 launch.climb_margin;0 = 关 |
+| `physics.a_z_limit` | 25.0 | 8.0 | 垂直加速度钳位 (m/s²) |
+| `physics.v_climb` | 20.0 | 8.0 | 最大指令爬升率 (m/s) |
+| `physics.max_tilt_deg` | 65.0 | 35.0 | 中段倾角帽 (°) |
+| `physics.max_tilt_terminal_deg` | 68.0 | 45.0 | 终端段倾角帽 (°),也是转弯半径限速所用的倾角 |
+| `physics.max_body_rate` | 3.0 | 3.0 | 机体角速率硬上限 (rad/s) |
+| `launch.enable` | true | true | 地面发射助推(保持发射姿态 + 定推力)的开关 |
+| `launch.thrust_g` | 4.0 | 4.0 | 助推推力 (g) |
+| `launch.release_accel` | 2.0 | 2.0 | m/s²,机体轴加速度超过它并保持一段时间就算脱扣 |
+| `launch.release_debounce` | 0.02 | 0.02 | s,加速度要保持在门限之上这么久才算脱扣 |
+| `launch.exit_speed` | 5.0 | 5.0 | m/s,兜底的退出条件:爬升率或沿发射轴的速度超过它 |
+| `launch.max_duration` | 2.0 | 2.0 | s,安全超时:到时告警一次并交给导引 |
+| `launch.climb_margin` | 1.5 | 0.0 | 地面发射隔离期的爬升界:\|v_z\| ≤ margin × 碰撞航线爬升率(本机沿视线的水平速度 × 高度差 / 水平距离);0 = 关 |
+| `launch.climb_accel` | 10.0 | 0.0 | 地面发射爬升界生效期间的垂直指令钳位 (m/s²);0 = 用 physics.a_z_limit |
+| `launch.lateral_rate_max` | 0.5 | 0.0 | 地面发射隔离期横向倾角参考的速率上限 (rad/s);0 = 关 |
+| `launch.los_rate_tau` | 0.3 | 0.0 | 地面发射隔离期导引律所读实测 λ̇ 的 EMA 时间常数 (s);0 = 关 |
+| `launch.yaw_rate_max` | 1.2 | 0.0 | 地面发射隔离期航向通道的速率预算 (rad/s);0 = 关 |
+| `estimation.w_guess` | 0.8 | 1.5 | 目标宽度先验 (m):只进 IMM-UKF(imm_ukf 后端与雷达宽度交接);leso 后端不读 |
+| `estimation.freeze_width` | true | false | IMM-UKF 是否把目标宽度锁在 w_guess;leso 后端不读 |
+| `perception.bbox_size_std_dev` | 3.0 | 2.0 | 框尺寸的加性噪声 σ_px:只进旧的尺寸 Kalman 滤波 |
+
+另有不少量不是节点参数,改它们要改代码。结构体的默认值:`LesoParams::vc_own_floor`(6 m/s),观测器的 `x2_max`(3 rad/s)、`tau_d_relax`(1.5 s)、`stale_hold_s`(1.0 s)、`stale_tau`(1.0 s)、`innov_noise_ref`(0.02 rad)、`innov_gain_floor`(0.15)、`innov_tau`(0.5 s)、`reject_reset_streak`(3),η 估计器的 `eta_max`(20)、`eta_start`(0.15)、门控的四个阈值、沉降时间(0.4 s)和 `settle_growth`(0.15)。此外还有直接写在函数里的字面量,例如 §0.4.4 的校正里那一些。
+
+### 0.6 测试与验证
+
+2026-12-24 重跑(`3ee66aa` 加上 P11 的改动),`colcon test` 的 18 个测试全部通过。与 `leso` 后端有关的:
+
+| 测试 | 规模 | 钉住的内容 |
+|---|---|---|
+| `controller_scale_free_test` | 297 项断言 | 指令不依赖框的像素宽度;隔离期里速度是封顶值;距离可信之后各个上限跟着距离走;抖振在 `leso` 后端关闭;`imm_ukf` 后端不受这些标志影响;陡仰角爬升下限 |
+| `leso_eta_slope_test` | 924 项断言 | η 估计器与 Python 参考实现逐帧一致;合成接近上的行为;门控;经过 `LesoStack` 的 `R_sf` 与 `b0 = 1/R_sf`;旧配置(`kalman`)的数值表 |
+| `leso_eta_gate_test` | 203 项断言 | 门控对框的尺寸台阶该做什么,对丢帧和飞过目标不该做什么 |
+| `controller_rail_exit_test` | 5882 项断言 | 三个接敌过程的逐位对照表:空中交接 `0xcddc1cebf04b1048`、无加速度计读数时的助推 `0x07d734de74cea34c`、观测器栈 `0x48e477f1c1cdb4f3`。另有地面发射隔离期的六节行为测试 |
+| `controller_launch_quarantine_test` | 15 个用例 | 地面发射隔离期五个设置的生效范围 |
+| `leso_guidance_test` | 10 个测试函数 | ENU 基底的符号、去旋转的不变性、本机加速度的符号、观测器的跟踪 |
+| `guidance_limits_test`、`controller_arrival_axial_cap_test`、`controller_leso_el_term_test`、`controller_leso_along_los_test` 等 | — | 各条纯函数律 |
+| `leso_params_consistency_test.py` | 27 个用例 | 静态检查,见下 |
+
+静态测试把“栈里没有宽度”写成了对源码的断言:`leso_guidance.h` 去掉注释后不含 `L_nom`、`b0_source`、`use_estimator_width` 等标识符;`LesoStack::step` 的参数恰好是 `[t_now, dt, a_world, v_des_cruise, vc_own]`;`b0` 和 `range_measured` 那两行的原文;导引状态只来自那个块,块后没有读 IMM-UKF 的相对状态;观测器喂的是实测视线;`w_guess` 的每一处读取都限于 IMM-UKF;控制器的像素门只在 `imm_ukf` 后端上;观测器闭合速度的投影基准不会跨任务残留;任务脚本写入的键集合。
+
+变异检验在私有副本上做过三轮:P8 44 个、P9 62 个、P10 69 个变异体,全部被杀死。飞行验证的数字在本文的 P8–P10。去宽度(P8)完成时的源码上,六场景验收批 18/18 命中、18/18 返航;宽度先验差 2.5 倍上下时,旧节点的撞前脱靶从 0.17 m 变到 0.32–1.05 m,先验错的时候它在用户场景 4 架里脱靶 3 架;新节点带着同样的错先验全部命中。之后 P9(方位钳位的顺序)和 P10(陡仰角爬升下限、轴向限速)的六场景批都带 `--no-return`,在最终源码上是 16/18:五个场景全部命中,用户场景 1/3。
+
+### 0.7 代码索引
+
+行号对应 `3ee66aa` 加上 P11 改动之后的工作树(2026-12-24);`leso_guidance.h` 和 `advanced_hybrid_controller.h` 的行号与 `3ee66aa` 相同。
+
+| 内容 | 位置 |
+|---|---|
+| 视线基底 `losRAz`、`losEAz`、`losEEl` | `src/leso_guidance.h:69-87` |
+| 观测器 `MultiRateLESO3`:复位、校正、预测、历史环 | `src/leso_guidance.h:114-359` |
+| 旧的尺寸 Kalman 滤波 `EtaFilter` | `src/leso_guidance.h:364-441` |
+| 膨胀率估计器 `EtaSlopeEstimator`:配置、`update`、外推 `eta`、`undoSizeFilter` | `src/leso_guidance.h:551-1149`(`update` 在 643,`eta` 在 945,`undoSizeFilter` 在 1042) |
+| `LesoParams`、`kRangeUnknown`、`LesoOutput` | `src/leso_guidance.h:1154-1344` |
+| `LesoStack`:复位、`visionUpdate`、`step`、`updateRange`、`channelCmd` | `src/leso_guidance.h:1346-1777`(`reset` 1362,`visionUpdate` 1401,`step` 1467,`updateRange` 1614,`channelCmd` 1712) |
+| `LesoInput` | `src/advanced_hybrid_controller.h:81-141` |
+| `range_known`、`r_gate` | `src/advanced_hybrid_controller.h:838-839` |
+| 横向律 | `src/advanced_hybrid_controller.h:877-886` |
+| 轴向速度律 | `src/advanced_hybrid_controller.h:1031-1140` |
+| 垂直律、沿视线分量 | `src/advanced_hybrid_controller.h:1265-1394` |
+| 推力矢量、油门、航向 | `src/advanced_hybrid_controller.h:1406`、`1854`、`1835-1839` |
+| 纯函数律 | `src/guidance_limits.h` |
+| 参数声明与加载、`[LESO-CFG]` | `src/interceptor_node_relative_imm_ukf.cpp:305-391`、`670-824` |
+| `bbox_callback` | `src/interceptor_node_relative_imm_ukf.cpp:1399-1691` |
+| 导引状态块 | `src/interceptor_node_relative_imm_ukf.cpp:1748-1788` |
+| 捕获与终端 | `src/interceptor_node_relative_imm_ukf.cpp:1940-2097` |
+| `step` 的调用与 `LesoInput` 的填写 | `src/interceptor_node_relative_imm_ukf.cpp:2129-2209` |
+| 调试数组 | `src/interceptor_node_relative_imm_ukf.cpp:2316-2421` |
+| 任务起点的复位 | `src/interceptor_node_relative_imm_ukf.cpp:2499-2509` |
+| `imu_callback`(其中 `a_world` 与本机速度的积分在 2697–2705) | `src/interceptor_node_relative_imm_ukf.cpp:2647-2715` |
+| 仿真任务脚本的参数写入 | betaflight `src/test/sitl/airsim_intercept_mission.py:189-232` |
+
+### 0.8 文档之外:已清理的和有意留着的
+
+对齐文档时扫描了包里文档之外的全部说明文字和注释,过时的都已修正,清单在 P11 第 2 节。下面这些是有意留着的:
+
+- `leso.eta_gain_cap`:节点加载它,`leso_guidance.h` 从不读。为了参数剖面的兼容留着,注释已注明未使用。
+- `prototype/leso_core.py`:仍是 2026-11 的设计(`b0 = s/L_nom`、Kalman η、钳位之后的 cos²),没有移植。文件头已注明它是设计记录,不是 C++ 栈的镜像。
+- `EtaSlopeEstimator::widthAt`:只有测试在读。
+- `.github/copilot-instructions.md` 是 `AGENTS.md` 的节选(带着一份缩短的 Pitfalls 节),没有 leso 后端那一节,不是镜像(`CLAUDE.md` 已改口)。
+- `tools/airsim_diag/`:整个目录被 git 忽略,只在本地;它的回放工具按录制时的参数工作。
 
 ## 1. 目标与范围
 
@@ -14,6 +571,8 @@
 2. **多速率三阶 LESO** —— IMU 速率预测(法向比力投影驱动)+ 视觉到达校正,同时输出滤波视线角速度 λ̇ 与目标机动集总扰动 d̂;
 3. **无测距 τ-导引** —— 视觉尺度膨胀率 η = ṡ/s = 1/t_go 的 α-β 滤波;
 4. **三通道控制** —— 偏航锁定(前馈 λ̇_az)+ 法向 LESO-APN(比例导引主项 + d̂ 前馈 + 平滑滑模项)+ 切向追击(垂直 FOV 保护)。
+
+> **2026-12-24 旁注**:第 3、4 条不是现行实现。η 来自框尺寸的斜率拟合;法向律是 `N·Vc_own·λ̇`,`d̂` 前馈默认关闭;没有切向追击通道,轴向是控制器共用的速度律。第 1、2 条仍然成立,只是预测在控制定时器里,不在 IMU 速率上。详见 §0。
 
 **不做**(本阶段): RK3576 500Hz 实机移植、NPU 检测器、雷达中段与 LESO 的融合(LESO 后端纯视觉;雷达路径不动)。
 
@@ -45,7 +604,15 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 
 **关键论断——LESO 的尺度不变性**: b₀ = s/L_nom,其中 s = bbox_px/fx ≈ W_true/R。取 **L_nom ≡ estimation.w_guess** 则 b₀ ≈ (W_true/w_guess)·(1/R):宽度先验误差 k 仅使等效导航比 N_eff = N·V_c·(L_nom/W_true) 偏差 1/k —— 与 IMM-UKF 相同的宽度敏感性,但**不污染任何距离门控**(LESO 无距离状态),这是相对优点。
 
+> **2026-12-24 旁注**:
+> - 表里 `500Hz IMU 预测` 一行不成立:预测在 `control_timer_callback` 里,按 `control.rate`(剖面 100 Hz)运行,`dt` 显式。
+> - 表里 `η 膨胀率滤波` 一行不成立:斜率拟合读像素尺寸 `√(宽·高)`,不除焦距。
+> - 表里 `任务门控` 一行不成立:`leso` 后端的门控不读 IMM-UKF 的 `r_est`。
+> - 上面的“关键论断”描述的是 2026-12-21 删除的设计。栈里没有 `L_nom`,`b₀ = clamp(1/R_sf, 0.005, 2)`;法向律是 `N·Vc_own·λ̇`。“不污染任何距离门控”现在以更强的形式成立:宽度先验不进导引的任何一条路径。详见 §0。
+
 ## 3. 分阶段计划
+
+> **2026-12-24 旁注**:P0–P5 已于 2026-11-16 至 11-20 做完。各阶段的“产出”和“门”是当时的计划,实际形态见 §0 和下文的日志。
 
 ### P0 设计定案(本文件 §4,数学对抗验证工作流结论回填)
 产出: 冻结的离散校正公式、ENU 基底与符号表、b₀/a_cmd 归一化、控制分配映射、门控策略、η 滤波增益、丢帧策略、ω_o 默认值。
@@ -61,7 +628,7 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 
 - 新头 `src/leso_guidance.h`(仅依赖 Eigen + 现有自由函数 `wrapAngle/tiltChannelRates/boresightAzimuth`): `MultiRateLESO3`、`EtaFilter`、`LesoGuidance`(输入 IMU/视觉/相机位姿,输出加速度矢量 + 偏航前馈)。
 - 节点集成(最小侵入): 参数 `guidance.backend: "imm_ukf"(默认)|"leso"`;`imu_callback` 增加 LESO 预测分支(独立 `leso_mtx_`);`bbox_callback` 增加解耦视线解算+LESO 校正分支(IMM-UKF 路径原样);`control_timer_callback` 按 backend 分派到 LESO 导引 → 复用倾转矢量尾段。
-- 单元测试 `test/leso_guidance_test.cpp`: 静止目标+机身剧烈旋转 → λ̇ 抑制 ≥20dB(leso.md §1.3 指标);阶跃机动 d̂ 收敛;角度环绕;η 钳位。
+- 单元测试 `test/leso_guidance_test.cpp`: 静止目标+机身剧烈旋转 → λ̇ 抑制 ≥20dB(当时 leso.md §1.3 的指标,现在是它附录 A.1 的 §1.3);阶跃机动 d̂ 收敛;角度环绕;η 钳位。
 - **回归门**: `guidance.backend=imm_ukf` 下全部现有场景输出不变(行为级),`colcon test` 全绿。
 
 ### P3 ROS harness A/B
@@ -85,8 +652,17 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 
 三视角对抗验证工作流(离散稳定性 / 几何符号 / 控制分配,数值复核)与 P1 原型闭环仿真共同定案。**已验证结论与文档 leso.md 的偏差均已实测**:
 
+> **2026-12-24 旁注 —— §4 各条的现状**(详见 §0.4):
+> - **4.1、4.2** 仍是现行设计。4.1 之后(2026-11-25,P6)又把校正移到量测历元,并用存下的输入回放到当前;量测时刻早于历史环时改用二阶回推兜底(回推量不超过 0.2 s),一阶回推已弃用。
+> - **4.3** 里已经失效的:`b₀ = s/L_nom` 和 `L_nom`(栈里没有宽度,`b₀ = clamp(1/R_sf, 0.005, 2)`)、`s = size_x/fx`(现在是像素尺寸 `√(w·h)`)、η 增益帽(`leso.eta_gain_cap` 加载但从不读)、`cos²(el)` 天顶守卫(剖面 `leso.az_zenith_cos2: false`,单因子 `cos(el)` 且在钳位之内)、球面 5g 帽(没有,每通道钳位是 `leso.a_lat_max`,剖面 18)。仍然有效的:|λ̇| 调度 `N`、η 键近距衰减、`x₂` 死区、`d_max = 15`、`d̂` 前馈默认关闭。
+> - **4.4**:默认和剖面的 η 估计器是斜率拟合(P7 续 28,2026-12-01 ~ 12-02;代码头注释记的是 11-30);对数域 Kalman 只作旧配置。`η̇ = η²` 留在拟合的外推律里。
+> - **4.5**:高低通道不是附加项,而是垂直律本身(`leso.vertical_pn: true`,2026-11-25),另有沿视线分量;dither 在 `leso` 后端关闭;剖面 `leso.yaw_ff_gain: 0.0`。复用尾段和关闭几何 APN 两条仍然成立。
+> - **4.6**:门控不再读 IMM-UKF(2026-12-21,P8):所有距离门读尺度无关的相对矢量,距离未知时 `r_gate = ∞`。“绝不用 dead-reckon 的角度”仍然成立。
+> - **4.7**:一阶回推加 ZOH 连续修正是被放弃的变体(见 4.1 的 (a));现行是上面 4.1 旁注说的历元校正加回放。
+> - **4.8**:没有 `L_nom`;`ω_o` 的声明默认仍是 15,节点上限 22,剖面飞 8;`η_gain_cap` 未读。丢帧策略里仍然有效的是弛豫那一半:视觉断流超过 1 s 后 `d̂` 以 1.5 s 的时间常数衰减。间隔超过 0.3 s 的帧不再由新息门拒收,而是直接让观测器复位到测量值。
+
 - **4.1 多速率校正 = 极点匹配单次校正(pole-matched one-shot),弃文档批式与 ZOH 保持两种方案。**
-  文档 §6.2 批式增益数值验证 **过热 2.76×/3.29×**,离散误差谱半径 **ω_o>25.5@30Hz 即发散**(ρ=18@100ms 丢帧);σ_x2=0.171 rad/s 超其自定指标 3.4×。
+  当时文档 §6.2(现在 leso.md 附录 A.1)的批式增益数值验证 **过热 2.76×/3.29×**,离散误差谱半径 **ω_o>25.5@30Hz 即发散**(ρ=18@100ms 丢帧);σ_x2=0.171 rad/s 超其自定指标 3.4×。
   会话内先后试了两种替代: (a) ZOH 保持新息连续修正——闭环稳定但**阶梯偏置** ~λ̇·T/2 经 β₃ 积分使 d̂ 在高 λ̇ 铁轨(实测 d̂ rms 12.5 vs 真值 1);且把 x₂ 外推进入新息会构成 +β₂·age 正反馈(x₂ 铁轨)。(b) **最终形式**: 每帧一次校正 x += K·e,K=[1−m³, 3(1−m)²(1+m)/(2T), (1−m)³/T²],m=e^(−ω_o·T),T=帧间隔——全部离散误差特征值精确落在 m(数值验证 1e-5, ω_o∈[12,26]×T∈[1/60,0.2] 全域),任意间隔无条件稳定,无帧间校正故无阶梯偏置;单测 x₂ rmse 0.019 rad/s、d̂ 误差 0.075 rad/s²(正弦 d=0.6cos(0.3t))。配套: 新息自适应门 10σ(测量噪声+x₂ 漂移)cap 0.35rad;间隔>0.3s 直接 reset;连拒 3 帧软复位(x₁ 吸到测量、x₂=x₃=0);**测量噪声调速器**( |e| EMA 比例缩放增益,AirSim 实测 λ_az 帧间 rms 24.7°/max 359° 时降档防铁轨)。
 
 - **4.2 ENU 基底与符号表**(文档为 NED 系,直接照抄 = 俯仰通道镜像,同 1104 反向发射失效类):
@@ -96,7 +672,7 @@ LESO 后端**插入导引路径,复用全部基础设施**:
   b₀=s/L_nom,s=**bbox size_x/fx**(与现有尺寸通道同源,弃 √(wh)——高度通道受姿态污染);**L_nom=估计器锁定宽度 x(9)(w_guess 兜底)**(历史设计;2026-11-30 起代码里 L_nom 恒为固定的 estimation.w_guess,见"续 26")——L_nom=0.45 常数对 W=1.5 气球使 N_eff 塌缩到 1.2 ⇒ 3.15m 脱靶(验证代理闭式推演);η 增益帽(η_gain_cap=2.5,防 N·Vc/R 末端 16/s×姿态滞后失稳);η 键近距衰减(η∈[1,3]→floor 0.4,C++ lateral_decay 对应物);**|λ̇| 调度 N**(5.5→4.5 over |λ̇|∈[0.4,1.0]:慢视线高 N 精确前置、快视线低 N 保稳定——orbit_5 1.8m→0.9m 的关键);x₂ 死区 0.015;az 通道 cos²(el) 天顶守卫;球面 5g 比力帽 + 每通道 12 m/s² 帽;d_max=15 rad/s²(40 是纯噪声裕度)。**d̂ 前馈默认关闭**(d_ff_gain=0:扫描中净负贡献——d̂ 含 2ηλ̇ 且滞后 ω_o⁻¹,高动态下反相注入;保留 b₀>0.10 近距门控的实验开关)。
 
 - **4.4 η 滤波**: [ξ,η] 对数域稳态 Kalman,**η 预测用 η̇=η²(常速逼近精确式)**——CV 预测中段低估 η 30-50%,直接饿死 N·η 前置(实测: orbit_fast 1/5→5/5 命中、orbit_5 1.8→0.9m 的最大单项改进);首帧测量初始化 ξ、η=0.3;测量噪声 r=(σ_px/size_px)² 自适应;η 钳位 [0.25,10]。
-- **4.5 控制分配(C++ 集成形态)**: **复用现有尾段,弃文档 §7.4 矢量分配**(T=m|f|, z_B=−f/|f| 在倾角帽生效时垂直过爬 +3.5 m/s²——正是历史 brake-climb 失效)。映射: a_h = att_bank·(a_cmd_az·ê_az 水平投影) + 现有轴向链(K_fwd·(v_des_eff−v)+死区+转弯半径帽+终端地板,方向 ê_los_xy);a_z = 现有级联垂直;LESO el 通道作为终端段(r_est<terminal_tilt_range)内斜坡引入的 ≤3 m/s² 有界附加垂直项;倾角帽/推力方位预算/抬头帽/FOV 钳位/EMA/slew/双通道速率律/**垂直优先油门** (a_z+g)/cos(tilt_actual) 全部不动。**LESO 激活时关闭几何 APN 项**(x₃ 与 K_apn 重建同一量,双前馈≈1.8× 过前置);观测性 dither 保留(IMM-UKF 仍需单目尺度,b₀=s/W_locked 时 dither 对 x₃ 泄漏恒为零)。偏航锁定: ω_world(2) += K_yaw·wrap(az_los−az_bore) + k_ff·x₂_az(k_ff 0.5→1.0 分阶段,世界系速率=λ̇_az 无需文档的 cosθ·secφ 换算)。切向追击不超 tan(max_tilt)·(a_z+g)≈6.9 m/s²(文档 15 m/s² 超验证包线)。
+- **4.5 控制分配(C++ 集成形态)**: **复用现有尾段,弃当时文档 §7.4(现在 leso.md 附录 A.1)的矢量分配**(T=m|f|, z_B=−f/|f| 在倾角帽生效时垂直过爬 +3.5 m/s²——正是历史 brake-climb 失效)。映射: a_h = att_bank·(a_cmd_az·ê_az 水平投影) + 现有轴向链(K_fwd·(v_des_eff−v)+死区+转弯半径帽+终端地板,方向 ê_los_xy);a_z = 现有级联垂直;LESO el 通道作为终端段(r_est<terminal_tilt_range)内斜坡引入的 ≤3 m/s² 有界附加垂直项;倾角帽/推力方位预算/抬头帽/FOV 钳位/EMA/slew/双通道速率律/**垂直优先油门** (a_z+g)/cos(tilt_actual) 全部不动。**LESO 激活时关闭几何 APN 项**(x₃ 与 K_apn 重建同一量,双前馈≈1.8× 过前置);观测性 dither 保留(IMM-UKF 仍需单目尺度,b₀=s/W_locked 时 dither 对 x₃ 泄漏恒为零)。偏航锁定: ω_world(2) += K_yaw·wrap(az_los−az_bore) + k_ff·x₂_az(k_ff 0.5→1.0 分阶段,世界系速率=λ̇_az 无需文档的 cosθ·secφ 换算)。切向追击不超 tan(max_tilt)·(a_z+g)≈6.9 m/s²(文档 15 m/s² 超验证包线)。
 - **4.6 门控策略: IMM-UKF 并行运行,仅供距离键控门控与日志,LESO 只换导引**(验证代理定量: η→距离在 capture_range 分辨率下不可解,η=2 对应 R∈[4,17.5]m 跨 Vc∈[8,35];capture/coast/fly-through/terminal_tilt/brake 全键于 r_est)。LESO 角度修正只用像素+位姿解算的 λ,绝不用 dead-reckon 的 cache 角度。
 - **4.7 t_cam 对齐**: 相机位姿环(at+SLERP+50ms 新帧保持,现有)已覆盖;t_cam 时刻状态对齐用一阶回推 x₁(t_cam)≈x₁−x₂·lag 做新息门(0.35 rad),修正本身按 4.1 的 ZOH 连续式(无需状态历史回放,原型已验证足够)。
 - **4.8 默认参数**(30Hz 视觉+100Hz IMU,原型扫定): ω_o=**15**(22 的 σ_x3 噪声经 1/b₀ 放大 22-43 m/s²,尾段 EMA 又把有效带宽压到 ~1Hz——高 ω_o 只喂噪声);N=5.5 调度;η_gain_cap=2.5;L_nom=动态 x(9)(同上,2026-11-30 起恒为固定的 w_guess);视觉时延对齐靠位姿环;丢帧 >1s 停修正+d̂ 弛豫(τ=1.5s),再捕获由 0.35 rad 新息门拒绝野帧。
@@ -110,7 +686,7 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 | orbit_5(AirSim 上限 5m/s) | **5/5 命中** 0.88-0.96m | 4/5,最差 1.13m | |
 | orbit_fast(8m/s) | **5/5 命中** 0.87-1.00m | 部分 | |
 | ct_hard(10m/s²,2× AirSim 上限) | 1.04-1.60m 近失 | 1.09-1.44 | 物理极限区,双后端同级 |
-| 解耦自检(±30° 摇晃+锁定平移) | **177.6 dB 抑制**(σ 43.4°→0.000°),λ̇ 残余 <0.0001 rad/s | — | leso.md §9 阶段一指标 ≥20dB 超额达标 |
+| 解耦自检(±30° 摇晃+锁定平移) | **177.6 dB 抑制**(σ 43.4°→0.000°),λ̇ 残余 <0.0001 rad/s | — | 当时 leso.md §9 阶段一的指标(现在在它附录 A.1)≥20dB 超额达标 |
 
 ### P3 结果(真实 C++ 节点,run_scenario.sh 双后端同场景)
 
@@ -122,6 +698,8 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 | orbit_8 | **1.36m 脱靶** | **0.64m 命中** | 高动态档决定性优势 |
 
 `colcon test`: drone_interceptor 4/4 全过(含新增 leso_guidance_test;apm_bridge gimbal_node_test 1 失败为先前已存在、与本工作无关)。
+
+> **阅读提示(2026-12-24)**:从这里到 P8 之前是按日期的调试日志,后面的条目取代前面的。其中几句话读起来像现行设计,实际已被取代:2026-11-19 的“终配置冻结于 apply_interceptor_profile”(12-14 起任务脚本不再写调参值,调参只在 yaml 里;它只写仿真自己的那几个键:相机、`imu_bias`、`controller.v_des`、`leso.debug_topic`、`leso.aim_drop_m`,以及脚本悬停交接的 `controller.standing_start`);11-20 的“SFT 替代 `r_est` 键控的全部轴向堆栈”(剖面里 SFT 关,轴向律读 `R_sf`)、“freeze_width 只影响 SFT 触发前的轴向帽”(`leso` 后端完全不读它)、“骑视线垂直律”(现行是高低通道 PN)、“APN 偏置 `kR` 0.5”(剖面 0)。现行设计以 §0 和 P8–P10 为准。
 
 ### P4 AirSim 调试记录(2026-11-16,链路打通过程)
 
@@ -182,12 +760,14 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 |---|---|---|
 | 批式校正增益过大引发 x2/x3 噪声放大 | ✅ 已闭环 | 极点匹配单次校正(全域特征值=e^(−ωoT) 验证 1e-5)+ 每帧跳变硬帽 + 噪声调速器 |
 | ENU/NED 符号错换(文档为 NED 系) | ✅ 已闭环 | §4.2 ENU 右手基底 + 单测不变性断言;诊断两次踩 90° 轴换算陷阱后实测确认 λ 全程正确 |
-| 云台与文档假设(捷联)不符 | ✅ 已闭环 | 完全复用 IMM-UKF 验证链(q_C_W+位姿环+pixel_to_los_nav);leso.md §V2.1 已修订对齐 |
-| L_nom=宽度先验误差放大导引增益 | ✅ 已闭环 | L_nom=固定 w_guess(部署);**升级发现**: w_est 收敛方差(0.56↔0.81)是运行间 miss 方差根因 → freeze_width 按检测器等效宽度冻结(§V2.4) |
+| 云台与文档假设(捷联)不符 | ✅ 已闭环 | 完全复用 IMM-UKF 验证链(q_C_W+位姿环+pixel_to_los_nav);当时 leso.md 的 §V2.1(现在它的附录 A.2)已修订对齐 |
+| L_nom=宽度先验误差放大导引增益 | ✅ 已闭环 | L_nom=固定 w_guess(部署);**升级发现**: w_est 收敛方差(0.56↔0.81)是运行间 miss 方差根因 → freeze_width 按检测器等效宽度冻结(当时 leso.md 的 §V2.4,现在附录 A.2) |
 | 与 IMM-UKF 并行导致行为耦合 | ✅ 已闭环 | 门控只读 + 单向 UKF→LESO(use_estimator_los,坐标系/云台全对齐 IMM-UKF 设定);默认路径零改动(harness/基线回归全绿) |
 | AirSim 场景上限 5 m/s 不够"高动态" | ✅ 已闭环 | harness orbit_8/orbit_5_noisy/orbit_5_spiky(乘性尺寸抖动+角度尖峰);8m/s 档 LESO 0.47m 全命中 vs 基线 1.36m 脱靶 |
 | (新增)部署检测器角度噪声(24.7°/帧) | ✅ 已闭环 | 发射检疫 + Hampel + 噪声调速器 + UKF-LOS 量测源(AirSim 剖面);根治路径留档 |
-| (新增)轴向末段失速(轨道目标 λ̇ 门反向) | ✅ 已闭环 | 视觉帽地板 11m/s + 等效宽度校准 + λ̇ 门 0.6(§V2.4);Vc 失速(15.5→−0.7)消除 |
+| (新增)轴向末段失速(轨道目标 λ̇ 门反向) | ✅ 已闭环 | 视觉帽地板 11m/s + 等效宽度校准 + λ̇ 门 0.6(当时 leso.md 的 §V2.4,现在附录 A.2);Vc 失速(15.5→−0.7)消除 |
+
+> **2026-12-24 旁注**:第 4、5、7、8 行描述的是宽度先验和 IMM-UKF 量测源那一版设计,已被取代(2026-12-21):`leso` 后端没有 `L_nom`,不读 `freeze_width`,不读 IMM-UKF 的状态(`use_estimator_los` 已删),观测器只吃实测视线;图像限速是斜率 × `R_sf`。第 1–3、6 行仍然成立。第 7 行留下的防护(发射检疫、Hampel、噪声调速器)都还在,第 1 行的每帧跳变帽也在。
 
 
 ### P4 终局 #2(2026-11-19 下午,r=8 @2.5 m/s,用户命令)
@@ -1300,7 +1880,7 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
 
 ### P8(2026-12-18 ~ 12-21):leso 后端去宽度先验——尺度无关距离 `R_sf = Vc_own / η`
 
-**0. 用户要求**:“请改进 drone_interceptor 中的 leso 控制算法,彻底不依赖 estimation.w_guess(因为不可能事先知道目标的实际宽度),及相关距离估计。请研究、实现并验证。使用 airsim_scenario_batch.py 验收”。基线:drone_interceptor `8b74d94`、betaflight `befc1c66d`,12-18 的验收批 17/18(悬停 2/3,已知的跟踪器丢目标)。调查报告、离线台架和每一批的原始记录都在 `~/workspace/intercept_scalefree_20261218/`(`analysis/<调查名>/report.md`、`batches/<批次>/`),本文只引结论。全部改动未提交。
+**0. 用户要求**:“请改进 drone_interceptor 中的 leso 控制算法,彻底不依赖 estimation.w_guess(因为不可能事先知道目标的实际宽度),及相关距离估计。请研究、实现并验证。使用 airsim_scenario_batch.py 验收”。基线:drone_interceptor `8b74d94`、betaflight `befc1c66d`,12-18 的验收批 17/18(悬停 2/3,已知的跟踪器丢目标)。调查报告、离线台架和每一批的原始记录都在 `~/workspace/intercept_scalefree_20261218/`(`analysis/<调查名>/report.md`、`batches/<批次>/`),本文只引结论。全部改动未提交(2026-12-24 注:已提交,`ed6b916`)。
 
 **结论**:`guidance.backend: leso` 不再读目标宽度先验、由它缩放的 IMM-UKF 距离,也不读任何像素门。它唯一的距离是尺度无关距离 `R_sf`(本机闭合速度 ÷ 光学膨胀率):观测器的输入尺度 `b0 = 1/R_sf`,距离门都读它,距离未知时所有距离门不动作。最终源码的六场景验收批 **18/18 命中、18/18 返航、六个场景全部通过**(基线 17/18)。同批交错 A/B 的 24 对里两臂全部命中,撞前脱靶中位相差 −19…+6 cm(只有验收场景的 +4 cm 在统计上分得出来);先验差 2.5 倍时基线脱靶从 0.17 m 变到 0.32–1.05 m(一架脱靶),新节点不变。先验错的时候基线在用户场景 4 架里脱靶 3 架,新节点带着同样的错先验 4 架都命中;气球视觉尺寸 0.6× / 2× 时两节点都命中,新节点脱靶 0.14 / 0.65 m,基线 0.27 / 0.84 m。代价:`R_sf` 的误差 p10–p90 约 ±25 %,中段一次约 0.5 s 的偏高到 1.5 倍,距离门因此偏 4–6 m;都是软门限。
 
@@ -1325,7 +1905,7 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
 - 隔离期的冲刺段 26 架 100 % 贴在轴向速度下限 0.88 上,转弯半径限速在这段不起作用 → 距离未知期间不需要转弯半径限速,改用 18 m/s 的闭合速度封顶。
 
 **2. 设计**(定稿;`notes/design.md` 的第一版草稿已被取代)
-- **尺度无关距离** `R_sf = Vc_own / η`(`LesoStack::updateRange`):本机闭合速度 ÷ 框尺寸斜率拟合的膨胀率 = 本机闭合速度 × 到达时间,不含任何目标尺度。量测条件:拟合新鲜(≤ `leso.eta_carry_max`)、η > 0、`Vc_own ≥ leso.vc_own_floor`(6 m/s:再低就是两个小数之比),且不在发射隔离期内。原始商噪声大、头几次拟合差 2–4 倍,所以用无斜坡的鲁棒平滑:对“`R` + 本机闭合位移 `X`”在 `leso.range_window_s`(0.6 s)窗内取中位数,再减去 `X`(目标没有径向运动时 `R + X` 是常数:中位数剔得掉离群值,又不滞后接近);拟合过期时按本机闭合速度推算。`range_valid` 只有一个标志:量测过一次即为真。隔离期内什么都不记,距离在隔离期结束后的第一次量测时才有(实测 2.58–2.62 s)。
+- **尺度无关距离** `R_sf = Vc_own / η`(`LesoStack::updateRange`):本机闭合速度 ÷ 框尺寸斜率拟合的膨胀率 = 本机闭合速度 × 到达时间,不含任何目标尺度。量测条件:拟合新鲜(≤ `leso.eta_carry_max`)、η > 0、`Vc_own ≥ vc_own_floor`(6 m/s:再低就是两个小数之比;这是 `LesoParams` 结构体的默认值,不是节点参数,2026-12-24 更正),且不在发射隔离期内。原始商噪声大、头几次拟合差 2–4 倍,所以用无斜坡的鲁棒平滑:对“`R` + 本机闭合位移 `X`”在 `leso.range_window_s`(0.6 s)窗内取中位数,再减去 `X`(目标没有径向运动时 `R + X` 是常数:中位数剔得掉离群值,又不滞后接近);拟合过期时按本机闭合速度推算。`range_valid` 只有一个标志:量测过一次即为真。隔离期内什么都不记,距离在隔离期结束后的第一次量测时才有(实测 2.58–2.62 s)。
 - **观测器**:`step(t, dt, a_world, v_des, vc_own)`,不再收宽度;`b0 = clamp(1 / R_sf, 0.005, 2)`,没有距离时为 0。膨胀估计器从第一个框起就喂(隔离期在内),隔离期结束时拟合已有 2 s 历史。
 - **量测**:实测视线;`leso.aim_drop_m` 的下移在 `R_sf` 处换算成角度;没有距离时瞄框心,告警一次。
 - **节点 `[guidance-state:begin] … [guidance-state:end]` 块**:交给控制器的相对向量 = 观测器状态的方向 × `R_sf`(观测器未激活时是实测视线按实测角速度外推)。没有距离时幅值给 `leso::kRangeUnknown`(1e4),由 `LesoInput::range_valid` 告诉控制器:各条律读标志,不读幅值。捕获、丢帧、刹车种子都读这个向量;IMM-UKF 的状态只进日志和调试数组。
@@ -1337,7 +1917,7 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
   - 商改用 `t − L` 时刻的 `Vc_own`(`analysis/eta_lag.py`,L 到 0.6 s):几乎不变。中段这次偏高不是本机速度滞后,而是 η 在 4.0–4.75 s 的一次下探(表观框宽 × 距离在 1 s 内起伏 2 %;基线节点里同样存在,只是基线不拿它定距离)。
   - 继续喂 IMM-UKF 方位、按曲率或运动学估距:见第 1 节。
 
-**3. 实现**(drone_interceptor,未提交)
+**3. 实现**(drone_interceptor,当时未提交;2026-12-24 注:已提交 `ed6b916`)
 - `src/leso_guidance.h`:栈去 `L_nom`;`updateRange`;`LesoOutput::range_sf / range_raw / range_valid / range_measured / t_go`;`LesoParams::range_window_s`、`sft_range_on`;`kRangeUnknown`。
 - `src/guidance_limits.h`:`terminal_speed_floor_cap_observable`(可观测性条件不再读像素)、`scaleFreeRange`。
 - `src/advanced_hybrid_controller.h`:`LesoInput::range_valid`;`r_gate`;`set_scale_free_speed_laws(斜率, 隔离封顶, 终端限速门)`。
@@ -1347,8 +1927,8 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
 - `AGENTS.md`、`CLAUDE.md`、`tools/airsim_diag/README.md`、`tools/airsim_diag/width_prior/README.md`(后者标为历史:`replay_b0.cpp` 要旧的 `L_nom`,已编不过);`replay_leso.cpp`、`replay_ctrl.cpp` 跟着移植。
 
 **4. 离线验证**(最终源码)
-- `colcon test`:18 / 18。新增 `controller_scale_free_test`(166 项:框宽 8 / 40 / 200 px 同指令、隔离封顶、0.88 下限、距离 EMA 重新播种、标志决定而非幅值、APN 的哨兵和门、可信距离下的各上限、终端限速门的距离条件、图像限速 = 斜率 × 距离、抖振、imm_ukf 后端不受这些标志影响、参数校验)。`leso_eta_slope_test` 915 项(距离和 `b0 = 1/R_sf` 一节重写,含隔离期不量测、复位清距离、宽度 ×3 不变)。静态测试 25 项(新增 7 项钉住“栈里没有宽度”“导引状态只来自这个块”“观测器喂的是实测视线”“先验只到估计器和 imm_ukf 后端”等)。
-- 金表:`controller_rail_exit_test` 的 kLesoStack 重录(`0x4275eac24856e328`,用构建自己的旗标 -O3 -DNDEBUG);两张旧表的哈希不变(`0xcddc1cebf04b1048`、`0x07d734de74cea34c`)。
+- `colcon test`:18 / 18。新增 `controller_scale_free_test`(166 项:框宽 8 / 40 / 200 px 同指令、隔离封顶、0.88 下限、距离 EMA 重新播种、标志决定而非幅值、APN 的哨兵和门、可信距离下的各上限、终端限速门的距离条件、图像限速 = 斜率 × 距离、抖振、imm_ukf 后端不受这些标志影响、参数校验)。`leso_eta_slope_test` 915 项(距离和 `b0 = 1/R_sf` 一节重写,含隔离期不量测、复位清距离、宽度 ×3 不变)。静态测试 25 项(2026-12-24 注:P9 增加穿越检测那条之后是 26 项;新增 7 项钉住“栈里没有宽度”“导引状态只来自这个块”“观测器喂的是实测视线”“先验只到估计器和 imm_ukf 后端”等)。2026-12-24 在 `3ee66aa` 上复跑:`colcon test` 18 / 18,`controller_scale_free_test` 297 项、`leso_eta_slope_test` 924 项、`controller_rail_exit_test` 5882 项、`leso_eta_gate_test` 203 项(含之后 P9、P10 增加的断言)。
+- 金表:`controller_rail_exit_test` 的 kLesoStack 重录(`0x4275eac24856e328`,用构建自己的旗标 -O3 -DNDEBUG;同日 P9 因方位钳位的顺序再次重录,现在是 `0x48e477f1c1cdb4f3`,2026-12-24 注);两张旧表的哈希不变(`0xcddc1cebf04b1048`、`0x07d734de74cea34c`)。
 - 变异(`mutation/mutate.py`,私有副本,`mutate_run2.log`):44 个变异体全部杀死;其中 10 个(节点 control timer 里的 9 个和 `r_gate` 换成 `r_norm` 的那个)只有静态测试杀得死。
 - betaflight 任务脚本单测 205 / 205。
 
@@ -1457,11 +2037,11 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
 4. **2× 视觉尺寸的气球上两臂都变差**(0.65–0.84 m,都命中):框在几米内占满画面、瞄准几何随视觉尺寸变,与先验无关;没有细查。
 5. **只飞过仿真**:真机没有飞过;真机剖面就是现在这份 yaml。真机跟踪器不是 `drone_tracker`(用户 12-15 说明),框尺寸的噪声特性不同,`leso.eta_size_tau`(撤销跟踪器尺寸滤波的时间常数)要按真机跟踪器重标。
 6. **独立评审没有做完**:设计评审和行为评审的子代理 12-21 09:40 起因账户配额中断,只留下半成品(`analysis/review-*`)。这次改动只有我自己的评审、单测、变异和飞行验证。
-7. **未提交**:drone_interceptor 17 个文件改动、`test/controller_scale_free_test.cpp` 未 `git add`;betaflight 任务脚本和它的单测未提交。
+7. **未提交**:drone_interceptor 17 个文件改动、`test/controller_scale_free_test.cpp` 未 `git add`;betaflight 任务脚本和它的单测未提交。(2026-12-24 注:drone_interceptor 的改动已提交 `ed6b916`,那个测试文件已在库中;betaflight 的已提交 `af186e71f`。)
 
 ### P9(2026-12-21 下午):手持发射拦截 20 m 轨道 @ 8 m/s 气球脱靶——末段横向上限、假捕获与“爬升慢”
 
-**0. 用户问题**:“为了视野更好,我修改了发射和目标气球的位置。在测试 `airsim_intercept_mission.py --balloon-motion orbit --balloon-orbit-radius 20.0 --balloon-orbit-speed 8.0 --no-interactive --guidance-speed 40.0 --handheld-launcher --no-return` 时,不能拦截成功,请分析原因,如何改进?”随后:“拦截器爬升速度有点慢,是否可以尝试 `leso.att_eta_on` 调低让爬升早开始?”yaml 的改动:`balloon_x 60 → 70`、`balloon_z −50 → −60`(轨道中心远了 10 m、高了 10 m)、`launcher_forward 8 → 158`。用户那一架:最近距 1.82 m(命中判据 1.0 m)。证据目录 `~/workspace/intercept_miss_20261221/`(`notes/status_20261221.md` 是工作记录;五个只读读者加逐条对抗核查的产物在 `analysis/`,结论汇总 `analysis/readers_results.txt`)。全部改动未提交。这一段的批次都带 `--no-return`,只判命中与撞前脱靶。
+**0. 用户问题**:“为了视野更好,我修改了发射和目标气球的位置。在测试 `airsim_intercept_mission.py --balloon-motion orbit --balloon-orbit-radius 20.0 --balloon-orbit-speed 8.0 --no-interactive --guidance-speed 40.0 --handheld-launcher --no-return` 时,不能拦截成功,请分析原因,如何改进?”随后:“拦截器爬升速度有点慢,是否可以尝试 `leso.att_eta_on` 调低让爬升早开始?”yaml 的改动:`balloon_x 60 → 70`、`balloon_z −50 → −60`(轨道中心远了 10 m、高了 10 m)、`launcher_forward 8 → 158`。(2026-12-24 注:提交的任务 yaml `af186e71f` 里是 `balloon_x` 60、`balloon_z` −50、`launcher_forward` 158;本段和 P10 里的 70 / −60、40 / −50 是当时没有提交的值。)用户那一架:最近距 1.82 m(命中判据 1.0 m)。证据目录 `~/workspace/intercept_miss_20261221/`(`notes/status_20261221.md` 是工作记录;五个只读读者加逐条对抗核查的产物在 `analysis/`,结论汇总 `analysis/readers_results.txt`)。全部改动未提交(2026-12-24 注:已提交 `ed6b916`)。这一段的批次都带 `--no-return`,只判命中与撞前脱靶。
 
 **结论**
 1. **不是位置改动、也不是 P8 的去宽度先验造成的**:同一命令下冻结的基线节点(宽度先验 1.3 m)6 架命中 2 架,去宽度节点 6 架命中 1 架;去宽度节点自然相位合计 19 架命中 3 架。
@@ -1502,7 +2082,7 @@ L1 之所以以前不要紧:34 架记录的标准场景里,观测器接管之后
 
 `a_lat_max` 40 在六个标准场景(新位置)里 16/18,对不改的 17/18:卡扣 3 架里丢 1 架(通过前 0.92 s 触发“越过”捕获,之前视线方位率摆到 −1.48 rad/s);两臂各有 1 架悬停交接没触发。参数把所有仰角的上限一起抬高,记录里没见过的大指令在发射段瞬态里也放得过去,所以改成律的修正。
 
-**4. 修复**(drone_interceptor,未提交)
+**4. 修复**(drone_interceptor,当时未提交;2026-12-24 注:已提交 `ed6b916`)
 - **方位钳位的顺序**(`leso_guidance.h`):`channelCmd(…, scale, …)` 把运动学因子放进钳位里,`out.a_az = clamp(需求 × cos(el), ±a_lat_max) × att`;上限是 `a_lat_max × att`,与视线仰角无关。仰角通道不变(`scale` = 1)。单测 `leso_eta_slope_test`:0° / 60° / 75° 都饱和在 18(原来 18 / 9 / 4.7),不饱和时指令 = 需求 × cos(el),衰减仍按比例压上限。金表:kLesoStack 重录(`0x48e477f1c1cdb4f3`,每拍的舍入不同),LEGACY_PINNED 第 702 拍第 0 个值 7.9788 → 8.1213(那一拍钳位起作用),两张旧表不变。
 - **穿越检测的两个护栏**(P8 的缺陷,`interceptor_node_relative_imm_ukf.cpp`、`guidance_limits.h`):
   - 机理 1:跟踪器的框跳一下,膨胀率从 0.35 窜到 0.86,R_sf 掉到真值的 0.4 倍约 0.3 s;P8 把 `min_vision_range_` 的锚从“框 ≥ 80 px”换成“有距离就锚”,它掉到 15 m 以下又回升 8 m,节点判成穿越:`b2_alat/a18_r3` 在真实距离 28 m 处捕获,提前 1.2 s,脱靶 9.15 m;`a30_r2` 提前 0.42 s,7.37 m。
@@ -1537,7 +2117,7 @@ L1 之所以以前不要紧:34 架记录的标准场景里,观测器接管之后
 
 ### P10(2026-12-21 晚):`a_lat_max` 定值、再次改位的气球,与"云台越陡垂直加速度越大"的分析、实现与验证
 
-**0. 用户两个要求**:(a)"请重飞一遍不带返航的六场景验收,需要修改 a_lat_max";(b)"云台与水平夹角越大,垂直加速度应该就越大,这样是否合理?请分析并改进"。期间用户又改了一次 `airsim_intercept_mission.yaml`(17:26):`balloon_x` 70 → **40**、`balloon_z` 回到 **−50**(`launcher_forward` 仍 158)——所以 (a) 的批次全在新位置:轨道中心在发射点前 40 m、上 50 m,"user"场景(轨道 20 m @ 5 m/s)的脚本时序 × 轨道周期使气球每次都转到**近侧**触发(15/15 架:水平 20.1–21.0 m、距离 54 m、仰角 67–68°)——一发近乎垂直的 5–6 s 短打。证据 `~/workspace/intercept_miss_20261221/`(`notes/status_20261221.md` 的傍晚部分、`analysis/initial_geometry.py`、`arrival_deficit.py`、`ael_sign.py`、`floor_gate.py`)。
+**0. 用户两个要求**:(a)"请重飞一遍不带返航的六场景验收,需要修改 a_lat_max";(b)"云台与水平夹角越大,垂直加速度应该就越大,这样是否合理?请分析并改进"。期间用户又改了一次 `airsim_intercept_mission.yaml`(17:26):`balloon_x` 70 → **40**、`balloon_z` 回到 **−50**(`launcher_forward` 仍 158;2026-12-24 注:提交的 yaml `af186e71f` 里是 60 / −50 / 158)——所以 (a) 的批次全在当时的新位置:轨道中心在发射点前 40 m、上 50 m,"user"场景(轨道 20 m @ 5 m/s)的脚本时序 × 轨道周期使气球每次都转到**近侧**触发(15/15 架:水平 20.1–21.0 m、距离 54 m、仰角 67–68°)——一发近乎垂直的 5–6 s 短打。证据 `~/workspace/intercept_miss_20261221/`(`notes/status_20261221.md` 的傍晚部分、`analysis/initial_geometry.py`、`arrival_deficit.py`、`ael_sign.py`、`floor_gate.py`)。
 
 **1. `a_lat_max` 的定值**(新位置,同批交错,`batches/c1_alat_newgeom`)
 
@@ -1567,8 +2147,35 @@ L1 之所以以前不要紧:34 架记录的标准场景里,观测器接管之后
 中位与 user 场景两次都变好,handheld 在验收批丢 1 架(1.20 m,与其已知相位敏感同族);`d1` 的 f55_r4 触发在 176° 相位,两臂同轮都脱靶(6.9 对 3.1 m)。**取舍:留在剖面 55**——用户关心的场景两次受益、总量持平;要旧律改 0 即可。
 
 **4b. `v_des` 剂量-响应(用户观察到"降 v_des 提高命中率",19:05–19:25)**:机理 = 67° 视线下"到达一致"的闭合速度只有爬升×cot(el) ≈ 6 m/s,而载具飞 13–17(命中的也带 13–27° 路径角亏损);但 `v_des` ≥ 18 时 `min(v_des, 转弯半径限速 16.7@54 m)` 让 40 与 24 逐拍相同、16 只差隔离期,真正减速从 ≤12 开始。`e1_vdes`(user 场景交错 4 架/臂):g40 1/4(中位 2.15 m)、g16 2/4(1.34)、g12 3/4(0.65)、**cap115 4/4(0.44/0.72)**——单调,且原理律 `controller.arrival_axial_margin` 1.15(垂直到达轴向限速,11-30 起关闭)最好:cap = margin×实际爬升×cot(el),只在陡视线咬合。给用户的立即可用项:`--guidance-speed=12` 或 `--param=controller.arrival_axial_margin=1.15`;写进剖面需先过六场景回归(旧几何里它亏 2 m/s 无收益,这正是当年关它的原因)。
+**4c. 写进剖面与六场景回归(19:24–19:38,用户拍板)**:`arrival_axial_margin` 0.0 → 1.15 进 `relative_imm_ukf_params.yaml`(节点声明默认本为 1.15,是剖面的 0 关的它;已提交 `3ee66aa`),静态 26/26、任务脚本 205/205。`f1_cap115_accept`(新位置,--no-return):**16/18**——验收 3/3(中位 0.23,当晚三批里最好)、手持 3/3(0.69)、卡扣 3/3(0.46)、快速 3/3(0.41)、悬停 3/3(0.34)、user 1/3(3.87/6.06)。带 cap 的接敌时间被拉长(验收 t+7.7–8.4 s 对 5.7),五场景全部命中、多数中位更好;user 的 1/3 与 e1 同臂 4/4 触发几何相同(水平 25.4、仰角 63°),参数确认到节点——小样本噪声叠在难几何上,合并 5/7 对其它臂合计 ~10/25。
 **5. 遗留**
 - 新位置的 user 场景是确定性的 67°/54 m 短打:任何 `a_lat_max`、加不加下限都在 2/4–2/3 徘徊,根子是触发相位与 0.3 s 的末段余量。要稳定命中,把气球挪远(13:57 的 70/−60 位置六场景 18/18)或把 user 场景的触发相位固定到远侧,是几何决定。
 - 下限在 13:57 位置(70/−60)的批次上没验证过。
 - "垂直加速度随仰角"的另一种实现(观测器仰角通道在陡角下的 b0/投影误差)未动:新几何里观测器视线率误差是信号的 30–100%(老几何 10%),值得单独查。
 - fast 场景中位 0.59 > 0.50 的判据线两次都未过(与本次改动无关,新位置里本来就贴线)。
+
+### P11(2026-12-24):文档对齐与收尾——两份文档的分工、过时之处的清理、三个代码侧观察的处置
+
+**0. 用户要求**:“目前leso算法已完全不依赖w_guess和距离估计，请更新leso.md和leso_dev_plan.md实现文档”;“请将 leso.md 作为介绍需求、原理及实现方案的文档,将 leso_dev_plan.md 作为具体研发实现的文档”;“请一并改掉其他过时的地方,并修正代码侧发现的问题”。
+
+**1. 两份文档**:[leso.md](leso.md) 重写为需求(§1)、原理(§2)、实现方案(§3),2026-11 的原方案和 11-19 的 v2 修订逐字保留为附录,开头一张对照表;本文新增 §0(分阶段与状态、与原计划的对照、逐项实现细节、参数全表、测试、代码索引),原计划和日志不删不改,被取代的条目旁加带日期的旁注。写作前按代码逐项取事实;写成后四轮只读核查(按范围分读者,每条发现再由独立读者反驳),核对约 2100 条陈述,改了 94 处。教训:每一轮为修复而新写的句子都要再查一轮——细节段里两个公式笔误(`60·D` 应为 `60/D`;求根方程多写了一个开头的 K,是从代码注释抄来的)到第三轮才被另一个视角的读者发现。
+
+**2. 文档之外的过时之处**:扫描后逐条核对,都已修正。`src/` 下的改动都是说明和注释,不改任何可执行语句(`src/` 去掉注释后与 `3ee66aa` 逐行相同,只有节点文件差下面 (A) 那一处;三份参数文件的取值不变)。测试和原型文件里另有两处不是注释:一个测试函数改名(`test_zoh_noise_bounded` → `test_observer_noise_bounded`),静态测试的豁免集合里去掉了一个节点其实已声明的键。
+- `AGENTS.md`、`CLAUDE.md`:`leso.vc_own_floor` 写成了节点参数;“IMU-rate”预测;`LesoInput` 被称作 `compute_control` 的最后一个参数;三张金表都被说成录自 `948629b`;指向两份文档的旧定位;`focal_length_` 这个不存在的成员,以及“宽度交接只准到焦距”的说法(焦距先取 `camera.intrinsics`;两份说明和 copilot 节选共三处);调试数组的说法(节点至多每 5 s 记一条错误日志,而且只有设了调试话题才有;真机的剖面没有设);“此外什么都不写”漏了悬停交接场景写的 `controller.standing_start`;`/mavros/statustext/send` 这个早已不存在的发布者;“空闲时在线标定加速度计零偏”(零偏是 `imu_bias` 参数,离线标定);只写了 `imm_ukf` 后端的控制流。`.github/copilot-instructions.md` 是 `AGENTS.md` 的节选而不是镜像(`CLAUDE.md` 已改口),其中同一句零偏的话也已改。
+- `src/leso_guidance.h` 的注释:文件头(ZOH 校正、mirror of record、守卫清单里的 η 增益帽和 cos²);`b0` 和“为 b0 携带宽度”的几处说法;撤销滤波公式里多写了开头 K 的方程(代码是对的);`sft_range_on` 的“0 = 不设距离门”;SFT 触发的像素门描述;重初始化标记“随下一帧”;`atten_floor otherwise`(代码取较大者);`quarantine_s` 的“接受但忽略”。
+- `src/advanced_hybrid_controller.h`:“观测性抖振在 `leso` 后端仍然运行”“两个后端共用”;SFT“加宽垂直项的上限”(代码里没有);距离 EMA 的注释说它还给终端减速用(只给转弯半径限速用)。
+- `test/controller_rail_exit_test.cpp` 的文件头:三张表都写成录自 `948629b`。
+- 节点:`b0 = s/L_nom`、“从宽度取距离尺度”、“ZOH 形式”三处;`ctrl_coeff_` 被三处说成 EMA(实际是固定增益);几个参数注释里过时的剖面值。
+- 参数文件的注释:`sft_range_on` 的 0;到达律“以停止包络为门”(实际以 `terminal_arrival_range`、各自的裕度和已知距离为门)和 `range_smooth_tc`“喂给终端减速”两句,主剖面和冻结的 harness、台架两份副本里都改了;台架副本头部“少 52 个键”(现为 56)和漏列的三个键。
+- `CMakeLists.txt`、`test/leso_params_consistency_test.py`、`test/leso_guidance_test.cpp`、`test/leso_eta_slope_test.cpp` 的注释;`tools/airsim_diag/README.md` 里已不存在的 `b0_source` 键(本地文件,不在库里)。
+
+**3. 代码侧的三个观察**:
+- **(A,已修)** `leso_prev_az_` / `leso_prev_el_` 在任务起点不复位。同一次开机里的第二次任务,观测器第一次 `step` 的 `Vc_own` 投影在上一次任务最后的视线上;第一次任务用的是成员初值 (0, 0),即世界 x 轴,与目标无关。只影响任务里的一拍(10 ms):闭合速度可以差到两倍本机速度,甚至变号,进而影响那一拍的比例导引项,以及尺度无关距离的第一个样本和位移累积。仿真里每架次是新进程,所以从未暴露;真机上节点跨任务常驻。修法:`step` 用自己的时间戳判断是不是本任务的第一次(时间戳随观测器复位),是的话用当拍导引读到的方位(`az_guid`、`el_guid`,即实测视线)作投影基准,之后仍用上一拍的观测器输出。静态测试新增一条(`test_the_closing_speed_basis_belongs_to_this_mission`);11 个变异里 10 个杀死,剩下 1 个与修正后的代码等价、按预期存活。
+- **(B,改注释)** `leso.sft_range_on` 取 0:三处注释写“0 = 不设距离门”,代码里 0 让尺度无关终端减速永不触发。这个语义从像素门那一代起就是如此(2026-12-21 之前的 `sft_bpx_on > 0.0` 同样)。不改行为,理由有三:没有哪份剖面把它设成 0;终端减速在剖面里是关的,2026-11-25 因为末端的轴向刹车带来沿迹误差被关掉之后一直没有打开(P6),也没有任何测试打开过它;把 0 改成“不设距离门”是对一个没有测试的可选功能改行为。三处注释和两份文档改为与代码一致。复核时还纠正了一处代码注释里的理由:原注释说距离门挡住膨胀率尖峰在半途误触发刹车,那是 2026-12-21 之前像素门的作用。现行的距离门由膨胀率算出来(`R_sf = Vc_own/η`),η 偏高只会让估计的距离偏小、更容易通过这道门,它并不独立于 η。触发条件里的两道门平滑的是同一个膨胀率(η 的 EMA 和距离的中位数),一起推迟触发、挡住小的或短时的尖峰,但都不是对膨胀率的独立校验,持续的大偏差两道门都会通过。
+- **(C,不是缺陷)** `bbox_callback` 在 IMM-UKF 初始化之前直接返回。IMM-UKF 在第一个带可用框的帧上必然初始化,而观测器正是在那一帧才第一次被喂,两者不会分叉;带框却被雷达在锁定前拒掉的帧,观测器本来就不该吃。加了一句注释说明,不改结构。
+
+**评审**:改动完成后做了两轮对抗性复核。第一轮(三个只读读者:代码与注释、维护说明与参数注释、两份文档)发现并改掉 35 处,多数是改写时新带进来的不准确:一个写错的日期、一句把两个互相矛盾的数字并在一起的话、两份参数副本里到达律的门写错、第一版静态测试没有钉住的顺序和配对。第二轮只查这些修正和文档里的记录,又改了 23 处:同一句话在别处还有一份没有改到的副本,以及上面 (B) 里那个写错的理由。第三轮只查第二轮的修正,又改了 6 处:(B) 的说明仍然把作用归给了其中一道门,重排一行注释时漏掉半句,代码索引两个区间的终点,两处同义的注释。
+
+**4. 验证**:`colcon build` 无警告;`colcon test` 18 / 18(静态测试 27 个用例;`controller_scale_free_test` 297、`leso_eta_slope_test` 924、`leso_eta_gate_test` 203、`controller_rail_exit_test` 5882 项断言,`controller_launch_quarantine_test` 15 个用例);任务脚本单测 205 / 205。**没有重飞**:(A) 只改任务里的第一拍,(B)(C) 和其余改动不改行为。证据目录 `~/workspace/leso_doc_sync_20261224/`(`fix/` 是这次的补丁脚本、扫描结果和变异检验用的私有副本)。
+
+**5. 遗留**:`leso.eta_gain_cap` 仍是加载但不读的参数(为了剖面兼容留着);`prototype/leso_core.py` 没有移植;`EtaSlopeEstimator::widthAt` 只有测试在读;(A) 在真机上的效果没有实测。

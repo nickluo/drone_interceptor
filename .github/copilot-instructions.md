@@ -37,7 +37,7 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
 - **IMM with 3 motion models**: Singer (mode 0), Coordinated Turn/CT (mode 1), Rotor — pure accel-relaxation, no drag term (mode 2)
 - **UKF**: `UnscentedKalmanFilter10D`, 2N+1 sigma points, `robust_cholesky` (LLT fallback to eigendecomp)
 - **Measurement**: 3D pixel `[u, v, size]` from bbox → pinhole projection `h_meas_pixel`
-- **IMU strapdown**: preintegration (alpha/beta) for ego-motion; online accel bias calibration during idle
+- **IMU strapdown**: preintegration (alpha/beta) for ego-motion; the accelerometer bias is the `imu_bias` parameter (offline calibration, `test/imu_bias_calibration.py`)
 - **Odometry-free**: ego-motion from IMU only; the controller's lateral observability dither provides the
   parallax baseline that makes monocular depth/scale observable
 - **Controller**: PN (proportional navigation) + IBVS, FOV keep-in-frame guard, soft-start ramp, axial jerk limit
@@ -98,7 +98,7 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 
 - `use_simulation` defaults `False` in the launch — verify before sim runs
 - Radar relay is OFF unless `radar.enable` / `launch_relative_imm_ukf.py use_radar:=True`
-- The width handover rides on `focal_length_` (from `camera.width_px` + `camera.fov_deg`);
+- The width handover rides on the focal length (`cam_fx_`: from `camera.intrinsics`, else from `camera.width_px` + `camera.fov_deg`);
   the launch defaults carry the REAL camera (1920x1200 / 71.51°) while `airsim_settings.json`'s
   camera "0" is 1536x960 / 72° - the AirSim mission writes the simulator camera into the node's
   profile; the bridge and the tracker carry their own copy of it

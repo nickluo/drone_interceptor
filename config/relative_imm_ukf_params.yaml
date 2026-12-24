@@ -10,7 +10,8 @@ interceptor_node_relative_imm_ukf:
     # per-channel LESO (leso_guidance.h). The leso.* block and the keys marked [LESO profile] are the control
     # tuning the real machine and the AirSim simulator share: the mission script flies this file as it is and
     # writes only the simulator's own values (camera.*, imu_bias, controller.v_des, leso.aim_drop_m,
-    # controller.standing_start; estimation.w_guess and freeze_width for the imm_ukf backend alone).
+    # leso.debug_topic, controller.standing_start for a scripted hover handover; estimation.w_guess and
+    # freeze_width for the imm_ukf backend alone).
     # The ROS harness runs on the frozen copy config/harness_params.yaml.
     guidance:
       backend: "leso"
@@ -42,7 +43,7 @@ interceptor_node_relative_imm_ukf:
       # from rest only (a ground launch, or a standing start): azimuth-channel authority floor in place of the
       # ramp's 0.15 start
       ground_launch_att_floor_az: 1.0
-      # ...and the floor of its eta-keyed close attenuation (atten_floor otherwise); 1.0 = none
+      # ...and the floor of its eta-keyed close attenuation (from a rest start the larger of this and atten_floor applies); 1.0 = none
       ground_launch_atten_floor_az: 1.0
       el_term_max: 3.0  # m/s^2, cap on the elevation channel's additive terminal term
       # s after the mission start: frames are accepted but the observer is held (launch pitch-over outliers)
@@ -55,7 +56,7 @@ interceptor_node_relative_imm_ukf:
       aim_drop_m: 0.1
       apn_kr: 0.0  # scale-free APN bias; 0 = off
       sft_enable: false  # scale-free terminal axial braking; false = off
-      sft_range_on: 35.0  # m, scale-free range inside which that braking may engage; 0 = no range gate
+      sft_range_on: 35.0  # m, scale-free range inside which that braking may engage; 0 = that braking never engages
 
     # Accelerometer bias in the body frame (m/s^2), subtracted before the strapdown preintegration. This is the
     # real machine's calibration (imu_bias_calibration.py, motors still; recalibrate after large temperature
@@ -135,7 +136,7 @@ interceptor_node_relative_imm_ukf:
     control:
       rate: 100.0  # Hz, control loop rate
       rate_tc: 0.02  # s, first-order response time constant of the body rates
-      # true: the body-rate command is low-passed with that time constant (only when use_simulation is false)
+      # true: the body-rate command is scaled by the fixed gain a first-order low-pass of that time constant would use (no filter state); only when use_simulation is false
       rate_control_attenuation: false
 
     # Camera intrinsics: exactly one of fov_deg or intrinsics must be valid, or the node refuses to start.
@@ -242,10 +243,11 @@ interceptor_node_relative_imm_ukf:
       # Optional vertical stopping envelope: v*delay + v^2/(2*accel) <= |dz|; zero acceleration disables it.
       vertical_brake_accel: 0.0  # m/s^2; 0 = fly-through interception, no vertical stop before contact
       vertical_brake_delay: 0.5  # s, control-loop delay allowance
-      # Terminal arrival-margin laws, gated on the stopping envelope above: (1) vertical: demand |v_z| >=
-      # terminal_arrival_margin * |dz| / t_go; (2) axial: cap the closing speed at arrival_axial_margin *
-      # max(|v_z|, 2 m/s) * r_xy / |dz|, floored at arrival_axial_floor. 0 disables each.
-      terminal_arrival_margin: 1.4  # x, arrival vertical-speed margin over dz/t_go; 0 = law (1) off
+      # Terminal arrival-margin laws (gated on terminal_arrival_range and a known range, not on the envelope
+      # above): (1) vertical: demand |v_z| >= terminal_arrival_margin * |dz| / t_go, in the cascaded altitude
+      # track alone; (2) axial: closing speed <= arrival_axial_margin * max(|v_z|, 2 m/s) * r_xy / |dz|, floored
+      # at arrival_axial_floor. terminal_arrival_margin 0 turns both off; arrival_axial_margin 0 the axial cap alone.
+      terminal_arrival_margin: 1.4  # x, arrival vertical-speed margin over dz/t_go; 0 = both laws off
       terminal_arrival_range: 35.0  # m, engagement radius of the arrival laws
       # x, gain of the vertical-reachability cap: the closing speed is capped at this times the realized
       # climb rate times r_xy / |dz|, so both channels can null the height error by arrival; binds only
@@ -268,7 +270,7 @@ interceptor_node_relative_imm_ukf:
       dither_freq: 0.3  # Hz, lateral dither frequency
       dither_min_range: 15.0  # m, no dither inside this range
       dither_max_bbox: 80.0  # px, no dither once the bbox is at least this large; 0 = off
-      # s, EMA on the radar range feeding the turn-radius cap and the terminal deceleration; 0 = off
+      # s, EMA on the range the guidance reads (the scale-free range on the leso backend), feeding the turn-radius cap; 0 = off
       range_smooth_tc: 0.3
 
     # State estimation: ego-motion from the IMU strapdown preintegration alone (no odometry).

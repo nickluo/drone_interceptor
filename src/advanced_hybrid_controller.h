@@ -73,8 +73,8 @@ inline double boresightAzimuth(const Eigen::Matrix3d& R_b2n, const Eigen::Matrix
 }
 
 // LESO backend injection (guidance.backend = "leso"): the LOS-space LESO
-// (leso_guidance.h) replaces the PN/APN lateral law and adds a bounded
-// terminal elevation term + a yaw-rate feedforward; the WHOLE tail machinery
+// (leso_guidance.h) replaces the PN/APN lateral law and, with vertical_pn, the vertical law
+// (a bounded terminal elevation term and a yaw-rate feedforward are optional); the WHOLE tail machinery
 // (tilt caps, thrust-azimuth budget, FOV clamp, EMA, slew
 // governor, two-channel rates, vertical-priority throttle) is shared with the
 // IMM-UKF path — default-constructed inactive => byte-identical legacy path.
@@ -85,8 +85,8 @@ struct LesoInput {
     double yaw_rate_ff = 0.0;   // rad/s, world-z rate feedforward (x2_az)
     double el_term_max = 3.0;   // m/s^2, cap on the additive vertical el term
     // Scale-free terminal (SFT): bypass the r_est-keyed axial chain with the
-    // tau law (a_R_tau) and widen the bearing-only el-term cap. a_az stays on
-    // the ESTIMATOR basis (e_perp_xy) — do NOT move it to the LESO's own
+    // tau law (a_R_tau). a_az stays on the basis of the relative vector the
+    // controller is handed (e_perp_xy) — do NOT move it to the LESO's own
     // lam_az basis: the lateral and heading channels must share one basis
     // (2026-11-20 harness: split bases -> roll-rate rail divergence).
     bool   sft_active = false;
@@ -234,7 +234,7 @@ public:
     // Vertical-reachability axial cap, the second of the two arrival laws (compute_control section
     // A): inside terminal_arrival_range_, cap the closing speed at
     // arrival_axial_margin_ * max(|v_z_realized|, 2) * r_xy / |dz|, but not below arrival_axial_floor_.
-    // A margin of 0 switches the cap off; the vertical arrival law above is not affected.
+    // The cap needs both margins above 0: this one 0 switches the cap off alone, the vertical law's 0 both.
     double arrival_axial_margin_ = 1.15;
     double arrival_axial_floor_  = 4.0;
     // Speed-scheduled PN + attitude reference slew governor (v_des=20 oscillation fixes).
@@ -441,10 +441,10 @@ public:
     double dither_max_bbox_ = 80.0;    // px, ALSO suppress the dither when bbox >= this size
     double last_bbox_size_ = 0.0;      // px, last live bbox (stale-hold across dropout frames)
     double last_bbox_t_ = -1.0;        // s, mission-relative time of last_bbox_size_
-    // Axial-only range EMA (radar smoothness): isolates the turn-radius cap + terminal-decel ramp
-    // from 10 Hz radar single-sample range noise. r_norm elsewhere (PN, dz, APN) stays unsmoothed.
-    // Lag is conservative during closing (over-estimates range -> cap allows slightly more speed,
-    // decel engages slightly later), so it biases against the over-braking we are fixing.
+    // Axial-only range EMA (radar smoothness): isolates the turn-radius speed cap from 10 Hz radar
+    // single-sample range noise; the cap is its one reader. r_norm elsewhere (PN, dz, APN) stays
+    // unsmoothed. The EMA lags a closing range (over-estimates it), so the cap allows slightly
+    // more speed; controller.range_smooth_tc, 0 = off.
     double r_norm_smooth_tc_ = 0.0;    // s, 0 = off (passthrough)
     double r_norm_ema_ = 0.0;
     double last_rn_ema_t_ = -1.0;
@@ -839,7 +839,7 @@ public:
         const double r_gate = range_known ? r_norm : std::numeric_limits<double>::infinity();
         // Axial-only range EMA (radar smoothness): r_norm carries +-~4 m of 10 Hz radar noise; fed
         // 1:1 into the turn-radius cap (sqrt(g*tan*r)) it swings v_des_eff and brakes every cycle.
-        // Smooth it ONLY for the axial chain (cap + terminal decel). Lag is conservative on closing.
+        // Smooth it ONLY for the turn-radius cap (the EMA's one reader). Lag is conservative on closing.
         // While the range is unknown (leso backend) nothing is smoothed: the next known tick seeds it.
         double r_norm_axial = r_norm;
         if (range_known && r_norm_smooth_tc_ > 1e-6) {
@@ -880,9 +880,9 @@ public:
             // attenuations apply here (bank taper, pitch-keyed tilt taper).
             // PN/APN are skipped entirely (x3 and the geometric APN reconstruct
             // the same quantity — running both double-counts the lead).
-            // The observability dither below still runs (its gates unchanged):
-            // the parallel IMM-UKF needs the parallax for the range-keyed gates,
-            // and the LESO's a_M input cancels it by design.
+            // The observability dither below does not run on this backend (its gate
+            // has !scale_free): it gives the IMM-UKF's monocular scale a parallax
+            // baseline, and that scale is not read here.
             a_lat_world = (att_lat * att_bank * leso.a_az) * e_perp_xy;
         } else {
         // LOS rate from the measured bearing ONLY (clean, no 1/r blowup, no v_est noise).
@@ -1004,9 +1004,9 @@ public:
         }
         }  // !leso.active (legacy PN/APN lateral path)
 
-        // Active observability dither (mid-course only; shared by BOTH backends): lateral sinusoid
-        // for monocular scale/depth. The parallel IMM-UKF needs the parallax for every range-keyed
-        // gate; the LESO is angle-only and its a_M input cancels the dither by design.
+        // Active observability dither (mid-course only; imm_ukf backend - see the gate below):
+        // lateral sinusoid for the IMM-UKF's monocular scale/depth. That estimator needs
+        // the parallax for its range-keyed gates; the leso backend reads no scale.
         bool dither_suppressed_by_bbox = false;
         if (dither_max_bbox_ > 0.0) {
             double s_eff = bbox_size;

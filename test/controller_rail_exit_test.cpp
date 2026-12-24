@@ -1,11 +1,12 @@
 // Unit tests of the ground-launch branches of the guidance (AdvancedHybridController,
 // src/advanced_hybrid_controller.h; observer stack src/leso_guidance.h).
 //
-// Part 1 pins, bit-for-bit against a table recorded from the source before the held-only boost
-// refactor (test/rail_exit_golden.h; commit 948629b), everything the ground-launch branches must
-// leave untouched: an engagement with no boost armed (an airborne handover), the boost without an
-// accelerometer reading (its speed fallback ends it; the legacy lateral law, since the engagement
-// never sets the backend flag), and the observer stack reset without a ground launch. Two
+// Part 1 pins, bit-for-bit against tables in test/rail_exit_golden.h (the airborne and the held-boost
+// tables recorded from commit 948629b, before the held-only boost refactor; the observer-stack table
+// re-recorded on 2026-12-21 for the width-free stack and the azimuth clamp's order) everything the
+// ground-launch branches must leave untouched: an engagement with no boost armed (an airborne handover),
+// the boost without an accelerometer reading (its speed fallback ends it; the legacy lateral law, since
+// the engagement never sets the backend flag), and the observer stack reset without a ground launch. Two
 // deterministic 4 s engagements drive compute_control through the boost, the observer quarantine,
 // the legacy lateral law, the cascaded vertical law, the elevation PN and the terminal caps; a
 // third drives LesoStack through its quarantine and authority ramp.

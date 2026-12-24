@@ -11,7 +11,7 @@
 //    accuracy against the EtaFilter, outlier rejection, gaps, the closed-form carry, clamps,
 //    start-up, reset, the ring buffer.
 // 3. The gate on box-size steps and the limits of the undo.
-// 4. Through LesoStack: the b0 sources, and the node's defaults on tracker-filtered sizes.
+// 4. Through LesoStack: the scale-free range and b0 = 1 / R_sf, and the node's defaults on tracker-filtered sizes.
 // 5. The legacy configuration against values the committed stack (git HEAD of 2026-12-01)
 //    produced on test/leso_legacy_scenario.h: it must not have moved.
 #include "../src/leso_guidance.h"
@@ -357,7 +357,7 @@ namespace
     }
 
     // The raw sequence with the gate on (nothing to undo): the +40 % box of frame 60 never enters
-    // a fit, and the width held for b0 is not its width.
+    // a fit, and the width the estimator carries (widthAt; a test-only carry) is not its width.
     void testGoldenGate()
     {
         leso::EtaSlopeConfig cfg = unfiltered();
@@ -976,7 +976,8 @@ namespace
     };
 
     // The tracker's mark through the stack (LesoStack::visionUpdate's last argument): it reaches the
-    // expansion estimator with the first frame the channels accept, skips the settling time far out,
+    // expansion estimator with the first frame fed to it (the first frame the channels accept in
+    // this test, which runs without a quarantine), skips the settling time far out,
     // and the legacy configuration never sees it. A target closing head-on from 60 m at 10 m/s, 30 Hz,
     // exact sizes, whose tracker re-initialises its box +7 % on frame 45 (R 45 m, eta 0.22; the gate's
     // threshold at 30 px is 10 %, so the gate alone does not catch the step).

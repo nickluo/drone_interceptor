@@ -2,11 +2,12 @@
 # 三轴自由姿态测试台专用参数剖面 (bench rig profile)
 # ============================================================================
 # 用法（本文件是 relative_imm_ukf_params.yaml 的副本 + 台架覆盖，可独立加载）:
-# 注意（2026-12-17 核对，2026-12-18 重数）: 副本停留在 2026-12-07 之前的版本，比主 yaml 少 52 个键 ——
+# 注意: 副本停留在 2026-12-07 之前的版本，比主 yaml 少 56 个键 ——
 # guidance.backend 与整个 leso.* 块（节点默认 imm_ukf；含 leso.az_zenith_cos2、leso.el_along_los）、launch.*
 # （助推六键中除 enable 外的五个，加 2026-12-18 起地面发射隔离期的五个: launch.climb_margin/climb_accel/lateral_rate_max/
 # los_rate_tau/yaw_rate_max）、controller 的 arrival_axial_*/gimbal_window_*/ground_launch_pn/max_yaw_rate/
-# standing_start/standing_start_climb_margin/a_lat_bank_*/visual_speed_slope、topics.attitude_increment/
+# standing_start/standing_start_climb_margin/a_lat_bank_*/visual_speed_slope/quarantine_speed_ceiling/
+# terminal_speed_range/vertical_floor_el_deg、topics.attitude_increment/
 # extended_state。这些键走节点默认值；要让台架
 # 跟上主 yaml 的导引，需手动同步。
 # 2026-12-17 起节点默认值不再等于主 yaml 的飞行值，本文件里显式写的 controller.turn_radius_cap_factor 0.8
@@ -19,7 +20,8 @@
 #   ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=false \
 #       parameters:=$(ros2 pkg prefix drone_interceptor)/share/drone_interceptor/config/bench_rig_params.yaml
 #
-# 台架前提（Z 轴朝前指向目标的工作点 ≈90° 俯仰）:
+# 台架前提（Z 轴朝前指向目标的工作点 ≈90° 俯仰；下面第 1、2、4 条说的宽度和距离只属于 imm_ukf 后端，
+# 按 guidance.backend=leso 起节点时不读 w_guess 与 freeze_width，焦距只进像素到视线角的换算）:
 #   1. 相机内参必须换成真实相机实测值（camera.intrinsics 或 camera.fov_deg）——
 #      焦距错则宽度/距离全歪（见 AGENTS.md 的 AirSim 教训）。
 #   2. w_guess 必须是目标的有效视觉宽度，一次标定:
@@ -90,8 +92,8 @@ interceptor_node_relative_imm_ukf:
       v_climb: 20.0               # m/s, max commanded climb rate
       v_descent: 20.0             # m/s, max commanded sink rate
 
-    # Retained test-profile entries; the current node uses its internal measurement-noise model,
-    # not these two parameters.
+    # Retained test-profile entry: bbox_size_std_dev is read only as the size noise of the legacy
+    # size-Kalman eta filter; bbox_pos_std_dev is not read by the node.
     perception:
       bbox_pos_std_dev: 12.0
       bbox_size_std_dev: 3.0
@@ -176,7 +178,7 @@ interceptor_node_relative_imm_ukf:
       # The turn-radius cap keeps the minimum turn radius inside the estimated range.
       # visual_speed_gain optionally adds a direct image-size cap, independent of range scale.
       #   cap = turn_radius_cap_factor · sqrt(g · tan(tilt) · r),  tilt = max_tilt_terminal inside
-      #   terminal_tilt_range (65° here), else max_tilt (55°).
+      #   terminal_tilt_range (95° here, clamped to 89° by the node), else max_tilt (95°, likewise).
       # The terminal floor is applied only when a sufficiently large, stable target is currently
       # observed. It is shared by hover and orbit missions; no scenario label is consumed.
       turn_radius_cap_factor: 0.8  # binding maneuverability cap (clamped [0.3,1.0] in the node; >1.0 warns+clamps). 1.0 = physics limit; <1 brakes sooner.
@@ -204,7 +206,8 @@ interceptor_node_relative_imm_ukf:
       # Zero acceleration disables it.
       vertical_brake_accel: 0.0   # fly-through interception: do not stop vertically before contact
       vertical_brake_delay: 0.5   # s, control-loop delay allowance
-      # Terminal arrival-margin law (two-sided, both gated on this envelope):
+      # Terminal arrival-margin laws (two-sided; both gated on terminal_arrival_range, the axial cap also
+      # on terminal_arrival_margin > 0, not on this envelope):
       #  (1) vertical: demand |v_z| >= terminal_arrival_margin * |dz| / t_go so the residual
       #      height error is removed BY arrival (the proportional dz law and the
       #      simultaneous-arrival profile cap leave no margin for vertical tracking lag —
@@ -231,10 +234,10 @@ interceptor_node_relative_imm_ukf:
                                    # serpentine used to persist into true close range (miss). 80px chosen
                                    # empirically (wrong_w x10 FOV sweep: 80px 7/10 vs 60px 5/10 vs off 6/10).
                                    # At focal~1057: W=1.5 -> 20m, W=0.8 -> 10.6m. 0 = off.
-      # Radar mid-course smoothness: EMA on the range feeding the turn-radius speed cap + terminal
-      # decel ramp. The 10 Hz radar range carries ~4 m noise; fed 1:1 into sqrt(g*tan(max_tilt)*r) it
+      # Radar mid-course smoothness: EMA on the range feeding the turn-radius speed cap. The 10 Hz radar range
+      # carries ~4 m noise; fed 1:1 into sqrt(g*tan(max_tilt)*r) it
       # swings v_des_eff and brakes every cycle. Lag is conservative on closing (over-estimates range
-      # -> cap allows slightly more speed, decel later). 0 = off. Drop to 0.2 if radar_only regresses.
+      # -> cap allows slightly more speed). 0 = off. Drop to 0.2 if radar_only regresses.
       range_smooth_tc: 0.3        # s, EMA time constant on the axial-chain range (0=off)
 
     # State estimation aiding
