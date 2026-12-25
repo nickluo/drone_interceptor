@@ -96,6 +96,16 @@ if(BUILD_TESTING)
     target_link_libraries(controller_gimbal_window_test m)
     add_test(NAME controller_gimbal_window_test COMMAND controller_gimbal_window_test)
 
+    # The axial push along the three-dimensional sight line (AdvancedHybridController::set_axial_along_los).
+    add_executable(controller_axial_along_los_test test/controller_axial_along_los_test.cpp)
+    target_link_libraries(controller_axial_along_los_test m)
+    add_test(NAME controller_axial_along_los_test COMMAND controller_axial_along_los_test)
+
+    # The thrust-axis drag feed-forward (AdvancedHybridController::set_axis_drag_coeff).
+    add_executable(controller_axis_drag_test test/controller_axis_drag_test.cpp)
+    target_link_libraries(controller_axis_drag_test m)
+    add_test(NAME controller_axis_drag_test COMMAND controller_axis_drag_test)
+
     add_executable(controller_arrival_axial_cap_test test/controller_arrival_axial_cap_test.cpp)
     target_link_libraries(controller_arrival_axial_cap_test m)
     add_test(NAME controller_arrival_axial_cap_test COMMAND controller_arrival_axial_cap_test)
@@ -140,6 +150,13 @@ if(BUILD_TESTING)
     if(Python3_FOUND)
         add_test(NAME leso_params_consistency_test
                  COMMAND ${Python3_EXECUTABLE} -B -m unittest leso_params_consistency_test
+                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test)
+        # The node itself starts on the profile and prints its [LESO-CFG] record: what the
+        # controller's unit tests cannot see (the running node's parameter reads and log calls)
+        add_test(NAME interceptor_node_startup_test
+                 COMMAND ${Python3_EXECUTABLE} -B interceptor_node_startup_test.py
+                         $<TARGET_FILE:interceptor_node_relative_imm_ukf>
+                         ${CMAKE_CURRENT_SOURCE_DIR}/config/relative_imm_ukf_params.yaml
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test)
     endif()
 

@@ -31,7 +31,7 @@ namespace
         c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);   // K_fwd 2, K_az 4, no dither
         c.set_terminal_arrival(1.4, 35.0);                            // arrival laws on, as in flight
         if (with_window) {
-            c.set_gimbal_window(20.0, 0.5);                            // bridge pitch_mission_max 70
+            c.set_gimbal_window(20.0, 0.5);                            // a 20 deg window (the bound is 32 - los_el)
         }
         return c;
     }

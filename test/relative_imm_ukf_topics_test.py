@@ -20,6 +20,7 @@ DEFAULT_TOPICS = {
     "imu": "/mavros/imu/data",
     "bbox": "/fpv/target_bbox",
     "gimbal": "/fpv/gimbal",
+    "attitude_increment": "/fpv/attitude_increment",
     "extended_state": "/mavros/extended_state",
     "mission_launch": "/fpv/tracker_trigger",
     "mission": "/fpv/mission_launch",
@@ -30,6 +31,8 @@ SUBSCRIPTIONS = {
     "imu": "sensor_msgs/msg/Imu",
     "bbox": "vision_msgs/msg/Detection2D",
     "gimbal": "sensor_msgs/msg/Imu",
+    # the bridge's 0x17: a rotation the simulator applied to the body without a gyro signal
+    "attitude_increment": "geometry_msgs/msg/Vector3Stamped",
     "extended_state": "mavros_msgs/msg/ExtendedState",
     "mission_launch": "std_msgs/msg/Header",
     "mission": "std_msgs/msg/Bool",

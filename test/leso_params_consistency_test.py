@@ -384,14 +384,18 @@ class LesoParamsConsistencyTest(unittest.TestCase):
                       "            throw std::invalid_argument(\"standing-start climb margin must be finite and nonnegative\");",
                       controller, "the margin must be validated before it reaches the law")
         self.assertEqual(node.count('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f"'), 1)
-        record = node.split('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f",', 1)[1].split(");", 1)[0]
-        self.assertEqual(re.findall(r'get_parameter\("([^"]+)"\)', record)[-9:],
+        # the format's last literal follows directly (no comma: another string argument would
+        # shift every value after it)
+        record = node.split('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f"', 1)[1].split(");", 1)[0]
+        self.assertNotIn('",\n', record.split("p.wo", 1)[0], "the literals after the pinned one are part of the format, not string arguments")
+        self.assertEqual(re.findall(r'get_parameter\("([^"]+)"\)', record)[-12:],
                          ["controller.turn_radius_cap_factor", "controller.a_lat_bank_start_deg",
                           "controller.a_lat_bank_end_deg", "controller.standing_start_climb_margin",
                           "launch.climb_margin", "launch.climb_accel",
                           "launch.lateral_rate_max", "launch.los_rate_tau",
-                          "launch.yaw_rate_max"],
-                         "the record must end with those nine parameters, in the format's order")
+                          "launch.yaw_rate_max", "controller.axial_along_los",
+                          "controller.axial_speed_floor_frac", "controller.axis_drag_coeff"],
+                         "the record must end with those twelve parameters, in the format's order")
         # the bound itself is a standing start's, never a ground launch's or an airborne mission's
         self.assertRegex(controller, r"if \(standing_start_ && ground_launch_pn_ && standing_start_climb_margin_ > 0\.0 && dz_target != 0\.0 &&")
         self.assertEqual(controller.count("standing_start_ = true;"), 1, "only begin_standing_start latches it")
@@ -598,6 +602,7 @@ class LesoParamsConsistencyTest(unittest.TestCase):
                       "camera.intrinsics",                    # popped: the yaml's would outrank fov_deg
                       "estimation.freeze_width", "estimation.w_guess", "leso.aim_drop_m",
                       "controller.v_des",                   # --guidance-speed: the one tuning key, per run
+                      "controller.axis_drag_coeff",         # the simulator plant's thrust-axis drag (not tuning)
                       *MISSION_ONLY}
     # Keys whose value in the profile is the REAL machine's and cannot equal the simulator's
     # (2026-12-07, the user's values): the mission must still write the simulator's own value for
@@ -650,6 +655,51 @@ class LesoParamsConsistencyTest(unittest.TestCase):
                      "estimation.gyro_attitude_during_mission", "controller.visual_speed_slope"):
             self.assertIn(name, params, name)
             self.assertNotIn(name, mission, f"{name}: the mission must leave it to this file")
+
+    def test_axis_drag_coeff(self):
+        """controller.axis_drag_coeff: the plant's aerodynamic drag along the body up axis, fed
+        forward into the thrust magnitude. The coefficient is the PLANT's own: the profile carries
+        the real machine's, not identified (0 = none), and the AirSim mission writes the simulator
+        plant's (test_profile_matches_airsim_mission's allow-list). A controller member, not a
+        LesoParams one, so the declared default is pinned against the controller's own here, with
+        the forwarding, the validation and the record (a --param that reports on while the member
+        is off is the failure this guards)."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        controller = (ROOT / "src" / "advanced_hybrid_controller.h").read_text()
+        name = "controller.axis_drag_coeff"
+        self.assertIn(name, decl)
+        self.assertEqual(decl[name][0], "double")
+        self.assertEqual(as_number(decl[name][1]), 0.0, "off by default: a profile that omits the key adds nothing")
+        self.assertRegex(controller, r"double\s+axis_drag_coeff_ = 0\.0;")
+        self.assertEqual(node.count('controller_->set_axis_drag_coeff(this->get_parameter("controller.axis_drag_coeff").as_double());'),
+                         1, "the coefficient must reach the controller, once")
+        self.assertEqual(controller.count(
+            "axis_drag_coeff_ = (std::isfinite(coeff) && coeff > 0.0) ? coeff : 0.0;"), 1,
+            "anything but a finite positive coefficient is off")
+        # the law: the ownship speed along the MEASURED body up axis, squared, signed; and the
+        # magnitude alone - outside its own block the feed-forward is read in the thrust line only
+        code = strip_comments(controller)
+        block = ("double axis_drag_ff = 0.0;\n"
+                 "        if (axis_drag_coeff_ > 0.0) {\n"
+                 "            const double v_up = R_b2n.col(2).dot(v_own_world);\n"
+                 "            axis_drag_ff = axis_drag_coeff_ * v_up * std::abs(v_up);\n"
+                 "            if (!std::isfinite(axis_drag_ff)) {\n"
+                 "                axis_drag_ff = 0.0;\n"
+                 "            }\n"
+                 "        }\n")
+        self.assertEqual(code.count(block), 1)
+        self.assertEqual([line.strip() for line in re.findall(r".*axis_drag_ff.*", code.replace(block, ""))],
+                         ["const double throttle = clamp((a_z + g) / cos_tilt_actual + axis_drag_ff, 2.0, 50.0);"])
+        # the record of what ran: [LESO-CFG] ends with it, its literal part of the format
+        self.assertEqual(node.count('" axLos=%d axFrac=%.2f"'), 1)
+        self.assertEqual(node.count('" drg=%.4f",'), 1)
+        if MISSION_SCRIPT.is_file():
+            params = dict(leaves(yaml.safe_load(YAML.read_text())
+                                 ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
+            self.assertEqual(params.get(name), 0.0, "the profile carries the real machine's coefficient: not identified, none")
+            mission = mission_profile(MISSION_SCRIPT.read_text())
+            self.assertEqual(mission.get(name), 0.0396, "the AirSim mission writes the simulator plant's coefficient")
 
     def test_mission_profile_guard_sees_every_write_form(self):
         """The guard above is only as good as its reader: each way of writing a tuning value into the
@@ -1070,11 +1120,20 @@ class LesoParamsConsistencyTest(unittest.TestCase):
             self.assertGreaterEqual(as_number(decl[name][1]), 0.0, name)
         self.assertAlmostEqual(profile["leso.range_window_s"], as_number(members["range_window_s"]), places=9)
         self.assertAlmostEqual(profile["leso.sft_range_on"], as_number(members["sft_range_on"]), places=9)
-        # the profile's two speed-law settings: the launch ceiling below the cruise ceilings the
-        # scenarios fly, the floor's range gate beyond where the turn cap reaches the floor
-        self.assertGreater(profile["controller.quarantine_speed_ceiling"], profile["controller.terminal_speed_floor"])
-        self.assertLess(profile["controller.quarantine_speed_ceiling"], 20.0)
-        self.assertGreater(profile["controller.terminal_speed_range"], 27.0)
+        # the profile's speed laws. (1) The terminal floor must not be cut by the turn-radius cap
+        # outside the floor's own range gate: the cap, at the terminal tilt and the profile's
+        # factor, falls to the floor at (floor / (factor*sqrt(g*tan(tilt))))^2 - the gate must begin
+        # beyond that. (2) The launch ceiling bounds the push while no range is in hand and cannot
+        # exceed the cruise demand. It is not tied to the floor from below any more: since
+        # 2026-12-25 the floor is the speed the craft arrives at (above the former 18-20 m/s).
+        cap_at_floor = (profile["controller.turn_radius_cap_factor"] *
+                        math.sqrt(profile["physics.g"] *
+                                  math.tan(math.radians(profile["physics.max_tilt_terminal_deg"]))))
+        r_floor = (profile["controller.terminal_speed_floor"] / cap_at_floor) ** 2
+        self.assertGreater(profile["controller.terminal_speed_range"], r_floor,
+                           "the terminal floor's range gate must begin beyond where the turn cap falls to the floor")
+        self.assertGreater(profile["controller.quarantine_speed_ceiling"], 0.0)
+        self.assertLessEqual(profile["controller.quarantine_speed_ceiling"], profile["controller.v_des"])
         self.assertEqual(profile["guidance.backend"], "leso")
 
     def test_the_controller_s_pixel_gates_are_the_imm_ukf_backend_s(self):
