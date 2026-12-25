@@ -162,7 +162,7 @@ interceptor_node_relative_imm_ukf:
       K_dz_dn: 2.0  # 1/s, descent responsiveness
       # m/s, cruise closing-speed ceiling and bound of the terminal speed floor (in the simulator a per-run value,
       # --guidance-speed)
-      v_des: 40.0
+      v_des: 30.0
       use_imu_axial_speed: true  # true: short-horizon IMU speed aiding of the axial law (no odometry)
       # from rest only (a ground launch, or a standing start): while the observer is in its launch quarantine the
       # legacy lateral law uses the observer's navigation constant and the craft's own closing speed, floored at
@@ -192,9 +192,10 @@ interceptor_node_relative_imm_ukf:
       a_lat_bank_start_deg: 45.0
       a_lat_bank_end_deg: 60.0
       # Pitch-only gimbal MISSION window: nose-up (axial braking) is limited so the target stays
-      # gimbal_window_keep_frac of the vertical half-FOV inside the bottom edge of the image. 0 = off; 20 = the
-      # real C20S bridge profile.
-      gimbal_window_min_deg: 20.0
+      # gimbal_window_keep_frac of the vertical half-FOV inside the bottom edge of the image. 0 = off. Equals
+      # 90 - the bridge profile's gimbal.pitch_mission_max (45 for the real C20S profile); the two are changed
+      # together.
+      gimbal_window_min_deg: 45.0
       gimbal_window_keep_frac: 0.5  # fraction of the FOV half-angle to keep the target within
       # [LESO profile] rad/s, heading-rate limit: a bearing error becomes an image sweep on a pitch-only camera, and
       # faster than
@@ -215,16 +216,18 @@ interceptor_node_relative_imm_ukf:
       # Axial speed law: the cruise ceiling above, then the turn-radius cap, the image-size cap and the terminal
       # speed floor. Turn-radius cap = turn_radius_cap_factor * sqrt(g * tan(tilt) * r).
       # 1.0 = the physical turn limit, lower brakes sooner (clamped to [0.3, 1.0] in the node)
-      turn_radius_cap_factor: 0.5
-      terminal_speed_floor: 12.0  # m/s, floor after both proximity caps; bounded by v_des; 0 = off
+      turn_radius_cap_factor: 1.0
+      # m/s, the speed the craft arrives at: floor after both proximity caps; bounded by v_des; 0 = off. Its
+      # range gate below must begin beyond where the turn cap falls to this floor.
+      terminal_speed_floor: 30.0
       terminal_speed_bbox_threshold: 40.0  # px, bbox size the floor requires (imm_ukf backend)
       # [LESO profile] m, scale-free range (ownship closing speed / optical expansion) inside which the floor may
       # engage, in place of the pixel threshold, which moves with the target's width; 0 = the floor never engages
-      terminal_speed_range: 34.0
+      terminal_speed_range: 44.0
       # [LESO profile] m/s, closing-speed ceiling while no scale-free range is in hand (the observer's launch
       # quarantine: the box's growth lags the launch acceleration); the turn-radius, image and terminal caps wait
       # for it; never above v_des; 0 = none
-      quarantine_speed_ceiling: 18.0
+      quarantine_speed_ceiling: 20.0
       # [LESO profile] deg, sight-line elevation from which the elevation channel may not command a descent while the
       # target is above (the sight line's rate swings negative near a target orbiting overhead and the channel rails to
       # -a_lat_max of "stop climbing" while the craft is still 10-30 m below; the climb decays and the craft arrives low);
@@ -238,7 +241,24 @@ interceptor_node_relative_imm_ukf:
       # scaled toward the floor over [terminal_brake_range, lateral_decay_start].
       lateral_decay_floor: 0.4  # a_lat floor at terminal_brake_range (0..1)
       lateral_decay_start: 25.0  # m, where the attenuation begins; must be > terminal_brake_range
-      K_fwd: 1.5  # axial accel gain a_fwd = K_fwd*(v_des - v_fwd)
+      K_fwd: 2.5  # axial accel gain a_fwd = K_fwd*(v_des - v_fwd)
+      # true: toward a target above the craft, a positive axial command (a push) acts along the three-dimensional
+      # sight line - its horizontal part along the sight line's azimuth, its upward part added to the vertical
+      # command - so accelerating toward the target also builds the climb and the craft approaches it from below
+      # along the straight line it starts on. A brake stays horizontal. In the launch quarantine the standing
+      # start's and the ground launch's climb bounds then hold the climb on the line's own rate (no lead).
+      axial_along_los: true
+      # One level for the axial law's speed floor, in place of the three the law picks by scene (0.88, 0.82, 0.8):
+      # below this fraction of the speed demand the push is K_fwd*((1 - level)*demand - deadband); 0 = the three.
+      # A lower level accelerates harder and keeps the thrust axis closer to the sight line; it also needs thrust to
+      # spare beyond the drag along the up axis (controller.axis_drag_coeff), or the push starves the vertical channel
+      # near the plant's full thrust.
+      axial_speed_floor_frac: 0.9
+      # (m/s^2)/(m/s)^2, the airframe's aerodynamic drag along its up axis, quadratic in the craft's own speed
+      # along that axis: the thrust command adds coeff * v_up * |v_up| so that the commanded acceleration is
+      # delivered up to the plant's full thrust. The airframe's own value (the simulator's is written by the
+      # mission script); 0 = none
+      axis_drag_coeff: 0.0
       K_az: 4.0  # vertical-speed tracking gain a_z = K_az*(v_z_desired - v_z)
       # Optional vertical stopping envelope: v*delay + v^2/(2*accel) <= |dz|; zero acceleration disables it.
       vertical_brake_accel: 0.0  # m/s^2; 0 = fly-through interception, no vertical stop before contact
@@ -249,10 +269,12 @@ interceptor_node_relative_imm_ukf:
       # at arrival_axial_floor. terminal_arrival_margin 0 turns both off; arrival_axial_margin 0 the axial cap alone.
       terminal_arrival_margin: 1.4  # x, arrival vertical-speed margin over dz/t_go; 0 = both laws off
       terminal_arrival_range: 35.0  # m, engagement radius of the arrival laws
-      # x, gain of the vertical-reachability cap: the closing speed is capped at this times the realized
-      # climb rate times r_xy / |dz|, so both channels can null the height error by arrival; binds only
-      # where the sight line is steep (r_xy / |dz| small); 0 = cap off
-      arrival_axial_margin: 1.15
+      # x, gain of the vertical-reachability cap: the craft's own axial speed is capped at this times the realized
+      # climb rate times r_xy / |dz|, so both channels can null the height error by arrival; binds only where the
+      # sight line is steep (r_xy / |dz| small) or the craft below its line; 0 = cap off. The cap carries no
+      # target-speed term, so against a target receding along the sight line it throttles the craft down to the
+      # target's own speed.
+      arrival_axial_margin: 0.0
       arrival_axial_floor: 4.0  # m/s, the axial cap never slows the closure below this
       # [LESO profile] Image-size speed cap, camera- and target-independent: the cap is
       # max(visual_speed_floor, slope * range), closing speed allowed per metre of range. imm_ukf backend: the node

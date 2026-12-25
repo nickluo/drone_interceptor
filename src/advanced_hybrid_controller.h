@@ -102,9 +102,11 @@ struct LesoInput {
     // cascaded altitude track and its horizontal part -a_el*sin(el) is added
     // along the LOS, so the vehicle flies the collision course in the vertical
     // plane. Closed loop on a bearing-only rate with the IMU ownship accel
-    // inside the observer -> robust to the thrust-delivery scale error (AirSim
-    // realises ~0.71x of the commanded collective thrust) and to own-velocity
-    // bias, which the velocity P-law cascade was not (needed climb 9-14 m/s vs
+    // inside the observer -> robust to the thrust deficit along the axis (the
+    // plant's aero drag: AirSim realises ~0.71x of the commanded collective at
+    // 13 m/s along the thrust axis, its rotor chain being 1:1 before drag; see
+    // AdvancedHybridController::axis_drag_coeff_) and to own-velocity bias,
+    // which the velocity P-law cascade was not (needed climb 9-14 m/s vs
     // realised 4-9 m/s -> 0.73 m low pass in the first fixed-observer flight).
     bool   vertical_pn = false;
     // The elevation command's along-LOS part (node parameter leso.el_along_los, 2026-12-16). The
@@ -393,6 +395,51 @@ public:
     // 0 disables the limit.
     double gimbal_window_min_ = 0.0;                  // rad, camera-to-nose angle at the lower window bound
     double gimbal_window_keep_frac_ = 0.5;            // fraction of the vertical half-FOV kept clear below the boresight
+    // Axial push along the sight line (2026-12-25). Off: a_fwd is horizontal, along the LOS's
+    // azimuth. Toward a target above, a horizontal push turns the velocity vector away from a
+    // climbing collision course; the elevation law restores it only through the LOS rate it
+    // measures, so the craft sags below the course while it gathers speed and climbs late.
+    // At 20 m/s of closure that ended 0.6-1.9 m low (AirSim, hover handover at 22 deg of LOS
+    // elevation), and the only cure in the profile was to slow the axial closure to the climb
+    // the craft realises (arrival_axial_margin), which against a receding target brought the
+    // craft to a stand-off. On: a positive a_fwd (a push) is split over the LOS direction -
+    // a_fwd*cos(los_el) along its azimuth and a_fwd*sin(los_el) upward, the latter added to a_z
+    // and added to a_z before its slew, under the elevation law and in the launch quarantine
+    // alike; a brake stays the horizontal command it was (up the sight line it would be a
+    // descent) - so accelerating toward
+    // an elevated target also builds the climb rate the course needs (v_z = v_h*tan(los_el) from
+    // rest), the approach is the straight climb from below that the launch geometry starts
+    // with (the sight line keeps its elevation instead of steepening over a craft that sags), and
+    // the elevation law has no axial disturbance to fight: with the horizontal push its steady
+    // answer to a_fwd was a_el = a_fwd*sin(los_el), a brake along the sight line. The thrust
+    // axis then sits atan(g*cos(los_el)/(a_fwd + g*sin(los_el))) above the sight line - about
+    // 32 deg at 6.8 m/s^2 and 37 deg, 38 at 4 m/s^2 - so the closer the pointing is wanted, the
+    // harder the craft has to keep accelerating. Only while the target is above (los_el > 0):
+    // toward a target below the push stays horizontal and the elevation law descends onto it.
+    // In the launch quarantine the standing-start and ground launch climb bounds hold the
+    // cascade on the line's own climb rate (their margins are not applied: they exist to let
+    // the climb lead a horizontal push), so the hand-over to the elevation law finds the craft
+    // on the line.
+    bool axial_along_los_ = false;
+    // The axial law's speed floor as one level (controller.axial_speed_floor_frac; 0 = the
+    // scene-adaptive three the law picks: 0.88, 0.82, 0.8). Below the floor the push is
+    // K_fwd*((1-frac)*v_des_eff - deadband): with the three that is 12-20 percent of the demand,
+    // which in a 60-80 m engagement from rest leaves the craft 17-19 m/s of horizontal speed at
+    // the target whatever the demand (AirSim, 2026-12-25). With the push along the sight line
+    // (axial_along_los_) a harder push costs nothing in the vertical plane and points the thrust
+    // axis at the target; above the floor the law is as before (K_fwd*(v_des_eff - v)).
+    double axial_speed_floor_frac_ = 0.0;
+    // Aero drag along the body up axis, fed forward into the thrust magnitude (node parameter
+    // controller.axis_drag_coeff in (m/s^2)/(m/s)^2; 0 = none). The drag along that axis is
+    // quadratic in the craft's own speed component along it (in AirSim: the propeller discs),
+    // and the accelerometer reports the specific force net of it, so the acceleration the laws
+    // ask for is not what the craft gets: the axial law's push balances the drag at a speed
+    // well below its demand while most of the plant's thrust is unused. The thrust command adds
+    // coeff x v_up x |v_up| - v_up is the ownship velocity along the measured body up axis - so
+    // the commanded acceleration is delivered up to the plant's full thrust. The coefficient is
+    // the plant's own; not identified on the vehicle (0 there). The drag along the body's other
+    // axes is left to the feedback loops (a tenth of the axis coefficient in AirSim).
+    double axis_drag_coeff_ = 0.0;
     // Heading-rate limit (rad/s), 0 = only max_body_rate_. The pitch-only camera yaws with the
     // body, so the heading channel's P-law turns a bearing error into an image sweep the
     // tracker must follow; beyond what it can follow the box lags or freezes, the measured
@@ -752,6 +799,20 @@ public:
         gimbal_window_min_ = std::max(0.0, window_min_deg) * M_PI / 180.0;
         gimbal_window_keep_frac_ = clamp(keep_frac, 0.05, 1.0);
     }
+    // The axial push along the three-dimensional sight line (node parameter
+    // controller.axial_along_los): a_fwd is directed along the LOS, not along its horizontal
+    // projection, while the target is above the craft. See the member.
+    void set_axial_along_los(bool on) { axial_along_los_ = on; }
+    // One level for the axial law's speed floor in place of its scene-adaptive three (node
+    // parameter controller.axial_speed_floor_frac; 0 or non-finite = the three). See the member.
+    void set_axial_speed_floor_frac(double frac) {
+        axial_speed_floor_frac_ = (std::isfinite(frac) && frac > 0.0) ? clamp(frac, 0.3, 0.95) : 0.0;
+    }
+    // The thrust-axis drag feed-forward (node parameter controller.axis_drag_coeff; 0, negative
+    // or non-finite = none). See the member.
+    void set_axis_drag_coeff(double coeff) {
+        axis_drag_coeff_ = (std::isfinite(coeff) && coeff > 0.0) ? coeff : 0.0;
+    }
 
     // Odometry-free control with optional coordinated terminal speed limits. Inputs:
     //   R_b2n        : measured body->world attitude (rotation matrix). The attitude interface is
@@ -773,7 +834,8 @@ public:
     //   v_own_world  : ownship velocity in the world frame (IMU strapdown, zero at the mission
     //                  start): the launch boost's FALLBACK exit is exit_speed along the launch
     //                  axis (left at zero, the climb rate v_z alone ends it); the ground-launch
-    //                  form of the legacy lateral law also takes its closing speed from it
+    //                  form of the legacy lateral law also takes its closing speed from it; the
+    //                  thrust-axis drag feed-forward its component along the body up axis
     //   f_axis_up    : the accelerometer's specific force along the body up axis (m/s^2, bias
     //                  removed; NaN = no reading). Only the launch boost reads it: minus g cos(tilt)
     //                  it is the craft's acceleration along its axis, zero on the latch.
@@ -1108,7 +1170,9 @@ public:
         const bool launch_floor = scale_free && !leso.active;
         const double v_perp = range_known ? std::abs(r_norm * los_rate) : 0.0;
         const double v_floor_frac = (launch_floor || std::abs(atp_ema_) > 0.5) ? 0.88 : ((v_perp > 1.0) ? 0.82 : 0.8);
-        const double v_fwd_for_afwd = std::max(v_fwd_body, v_floor_frac * v_des_eff);
+        // controller.axial_speed_floor_frac: the profile's one level in place of the three above
+        const double v_floor_frac_used = axial_speed_floor_frac_ > 0.0 ? axial_speed_floor_frac_ : v_floor_frac;
+        const double v_fwd_for_afwd = std::max(v_fwd_body, v_floor_frac_used * v_des_eff);
         // Axial deadband: coast (a_fwd=0) within ±axial_deadband_ of v_des_eff. Kills the pitch
         // oscillation from radar v_closing noise (±1 m/s) during blind flight — the interceptor
         // cruises at v_des±deadband (all plenty for a kinetic-energy intercept) instead of chasing
@@ -1137,7 +1201,17 @@ public:
         has_last_ = true;
         last_debug_.a_fwd = a_fwd;
         last_debug_.v_des_eff = v_des_eff;
-        Eigen::Vector2d a_fwd_world = a_fwd * e_los_xy;
+        // axial_along_los_: the push along the sight line (see the member). The horizontal part
+        // rides with the lateral and elevation parts below; the upward part joins a_z before its
+        // slew (section B).
+        // Only a PUSH is turned up the sight line. A brake (a_fwd < 0) stays the horizontal one it
+        // was: turned up the sight line it would be a descent, past the steep-shot climb floor and
+        // every protection that keeps the thrust upright. A non-finite command is not split either.
+        const bool axial_along = axial_along_los_ && std::isfinite(los_el) && los_el > 0.0;
+        const bool push_along = axial_along && a_fwd > 0.0;
+        const double a_fwd_up = push_along ? a_fwd * std::sin(los_el) : 0.0;
+        Eigen::Vector2d a_fwd_world =
+            (a_fwd * (push_along ? std::max(std::cos(los_el), 0.0) : 1.0)) * e_los_xy;
 
         // ---- (B) Decoupled vertical: cascaded velocity-limited altitude track ------------
         const double dz_target = r_est(2);
@@ -1201,7 +1275,9 @@ public:
             if (std::isfinite(r_xy_start) && r_xy_start > 1.0) {
                 const double v_xy_los = v_own_world.head<2>().dot(e_los_xy);
                 const double course_climb = std::max(v_xy_los, 0.0) * std::abs(dz_target) / r_xy_start;
-                const double bound = standing_start_climb_margin_ * course_climb;
+                // with the axial push along the sight line the craft is already climbing on the
+                // line: its own climb rate, no lead (see axial_along_los_)
+                const double bound = (axial_along ? 1.0 : standing_start_climb_margin_) * course_climb;
                 v_z_desired = clamp(v_z_desired, -bound, bound);
             }
         }
@@ -1229,7 +1305,8 @@ public:
             if (std::isfinite(r_xy_launch) && r_xy_launch > 1.0) {
                 const double v_xy_los_l = v_own_world.head<2>().dot(e_los_xy);
                 const double course_climb_l = std::max(v_xy_los_l, 0.0) * std::abs(dz_target) / r_xy_launch;
-                const double bound_l = launch_climb_margin_ * course_climb_l;
+                // as the standing start's: no lead with the axial push along the sight line
+                const double bound_l = (axial_along ? 1.0 : launch_climb_margin_) * course_climb_l;
                 v_z_desired = clamp(v_z_desired, -bound_l, bound_l);
             }
         }
@@ -1319,6 +1396,13 @@ public:
         double a_z;
         if (vertical_pn) {
             a_z = clamp(a_el_used * std::cos(leso.lam_el), -a_z_limit_, a_z_limit_);
+            // No climb-rate term here: one on the line's climb rate for the craft's own speed
+            // (K_az x (v_h x dz/r_xy - v_z)) was flown on 2026-12-25 and took the lead out of the
+            // elevation law - it turns the velocity onto the CURRENT sight line, pure pursuit in
+            // the vertical plane - and the pre-strike miss grew with the target's speed (12
+            // flights: the acceptance median 0.06 -> 0.27 m against a 2.5 m/s orbit, one steep
+            // flight 0.41 -> 0.76 m against 5 m/s). What the plant does not deliver upward is
+            // left to the elevation law.
         } else {
         const double a_z_raw = K_az_ * (v_z_desired - v_z);
         a_z = std::isfinite(a_z_raw) ? clamp(a_z_raw, -a_z_limit_, a_z_limit_)
@@ -1337,6 +1421,14 @@ public:
                                               -leso.el_term_max, leso.el_term_max),
                         -a_z_limit_, a_z_limit_);
         }
+        }
+        // The push's upward half (push_along): on both paths, before the slew, so that the whole
+        // vertical command is one rate-limited quantity. On the cascade path the P-law then
+        // absorbs it against the line's climb rate: without it a hard push (a 16 m/s^2 horizontal
+        // command against the launch climb bound's 10 m/s^2) outran the climb in the launch
+        // quarantine and the craft arrived 1 m low (AirSim, 2026-12-25, 2 flights).
+        if (push_along) {
+            a_z = clamp(a_z + a_fwd_up, -a_z_limit_, a_z_limit_);
         }
         // Slew limit |da_z/dt|: the z-estimate can jump O(10 m) in one cycle; ramp a_z instead of
         // stepping it (which would pitch the body over).
@@ -1851,7 +1943,20 @@ public:
         // up, floored at 0.25 for caps beyond 90 deg.
         const double cos_tilt_actual = std::max(R_b2n(2, 2),
                                                 std::max(std::cos(max_tilt_rad + 0.2), 0.25));
-        const double throttle = clamp((a_z + g) / cos_tilt_actual, 2.0, 50.0);
+        // Thrust-axis drag feed-forward (axis_drag_coeff_): added here, to the magnitude alone -
+        // the attitude reference above and the stored commands are the laws' own - and along the
+        // MEASURED body up axis, the one the plant's drag acts on. v_own_world is zero before the
+        // first IMU frame of a mission; a velocity or attitude that is not finite gives a product
+        // that is not finite either, and that adds nothing.
+        double axis_drag_ff = 0.0;
+        if (axis_drag_coeff_ > 0.0) {
+            const double v_up = R_b2n.col(2).dot(v_own_world);
+            axis_drag_ff = axis_drag_coeff_ * v_up * std::abs(v_up);
+            if (!std::isfinite(axis_drag_ff)) {
+                axis_drag_ff = 0.0;
+            }
+        }
+        const double throttle = clamp((a_z + g) / cos_tilt_actual + axis_drag_ff, 2.0, 50.0);
 
         // max_yaw_rate_ limits LOS-heading sweeps during guidance; during a body-attitude hold
         // body-Z gets the same max_body_rate_ as roll and pitch.

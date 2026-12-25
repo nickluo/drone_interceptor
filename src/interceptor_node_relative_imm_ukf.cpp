@@ -223,13 +223,23 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.a_lat_bank_end_deg", 45.0);   // ... end (a_lat -> 0 above this bank)
     // Pitch-only gimbal MISSION window (see AdvancedHybridController::set_gimbal_window):
     // camera-to-nose angle at the window's lower bound = 90 - gimbal.pitch_mission_max of the
-    // bridge (20 deg for the C20S profile). Axial braking (nose-up) is then limited so the
+    // bridge (45 deg for the C20S profile). Axial braking (nose-up) is then limited so the
     // target cannot be pushed below the bottom of the image. 0 = off.
     // Heading-rate limit (rad/s): the pitch-only camera yaws with the body and the tracker can
     // only follow a bounded image sweep. 0 = only physics.max_body_rate applies.
     this->declare_parameter<double>("controller.max_yaw_rate", 0.0);
     this->declare_parameter<double>("controller.gimbal_window_min_deg", 0.0);
     this->declare_parameter<double>("controller.gimbal_window_keep_frac", 0.5); // fraction of the vertical half-FOV kept clear
+    // The axial push along the three-dimensional sight line while the target is above (see
+    // AdvancedHybridController::set_axial_along_los): accelerating toward it also builds the climb.
+    this->declare_parameter<bool>("controller.axial_along_los", false);
+    // One level for the axial law's speed floor in place of its scene-adaptive three (see
+    // AdvancedHybridController::set_axial_speed_floor_frac); 0 = the three.
+    this->declare_parameter<double>("controller.axial_speed_floor_frac", 0.0);
+    // The plant's aerodynamic drag along the body up axis, (m/s^2)/(m/s)^2: the thrust command adds
+    // coeff x v_up x |v_up| (see AdvancedHybridController::set_axis_drag_coeff). The plant's own
+    // value - the simulator's is written by the mission script; not identified on the vehicle. 0 = none.
+    this->declare_parameter<double>("controller.axis_drag_coeff", 0.0);
     this->declare_parameter<double>("radar.motion_gate_factor", 3.0); // widens the bbox-radar LOS gate for moving targets: bearing_tol += this * v_perp * delay / r
     this->declare_parameter<double>("controller.lateral_decay_floor", 0.4);  // Fix D: close-range a_lat floor
     this->declare_parameter<double>("controller.lateral_decay_start", 25.0); // Fix F: range lateral attenuation begins (m)
@@ -654,6 +664,9 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     controller_->set_gimbal_window(
         this->get_parameter("controller.gimbal_window_min_deg").as_double(),
         this->get_parameter("controller.gimbal_window_keep_frac").as_double());
+    controller_->set_axial_along_los(this->get_parameter("controller.axial_along_los").as_bool());
+    controller_->set_axial_speed_floor_frac(this->get_parameter("controller.axial_speed_floor_frac").as_double());
+    controller_->set_axis_drag_coeff(this->get_parameter("controller.axis_drag_coeff").as_double());
     controller_->set_max_yaw_rate(this->get_parameter("controller.max_yaw_rate").as_double());
     dither_radar_range_ = std::max(0.0, this->get_parameter("controller.dither_radar_range").as_double());
     vel_smooth_tc_ = this->get_parameter("estimation.vel_smooth_tc").as_double();
@@ -796,7 +809,9 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
             // the controller values a profile that omits them runs at the declared (former)
             // defaults for: speed cap, bank taper, the standing start's climb bound, and the
             // ground launch's five quarantine settings (launch.*, 0 = the law as before)
-            "cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f",
+            "cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f"
+            " axLos=%d axFrac=%.2f"  // the axial push along the sight line and its speed-floor level
+            " drg=%.4f",  // the thrust-axis drag feed-forward's coefficient
             p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
             p.apn_kr, p.quarantine_s,
             (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
@@ -821,7 +836,10 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
             this->get_parameter("launch.climb_accel").as_double(),
             this->get_parameter("launch.lateral_rate_max").as_double(),
             this->get_parameter("launch.los_rate_tau").as_double(),
-            this->get_parameter("launch.yaw_rate_max").as_double());
+            this->get_parameter("launch.yaw_rate_max").as_double(),
+            (int)this->get_parameter("controller.axial_along_los").as_bool(),
+            this->get_parameter("controller.axial_speed_floor_frac").as_double(),
+            this->get_parameter("controller.axis_drag_coeff").as_double());
     }
     radar_topic_target_ = this->get_parameter("radar.topic_target").as_string();
     radar_topic_own_ = this->get_parameter("radar.topic_interceptor").as_string();

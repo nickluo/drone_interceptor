@@ -276,12 +276,46 @@ the implementation (section 0 is the current state; "P6" ... "P11" the dated rec
   barely touches them (its A/B: user-scenario miss medians 2.62 -> 0.68 m / 1.92 -> 1.16 m;
   handheld lost one flight of one batch; `doc/leso_dev_plan.md` "P10").
 - Gimbal MISSION window (`controller.gimbal_window_min_deg` = 90 - bridge
-  `gimbal.pitch_mission_max`, 0 = off; AirSim profile 20): the pitch-only camera cannot
-  point below nose + 20 deg, so the controller limits nose-up (axial braking) to
+  `gimbal.pitch_mission_max`, 0 = off; vehicle and AirSim profile 45): the pitch-only camera cannot
+  point below nose + 45 deg, so the controller limits nose-up (axial braking) to
   `tf >= window - los_el - keep` (`set_gimbal_window`, `doc/leso_dev_plan.md` "P7 续 2").
   Without it a braking pull-up at 18-52 m dragged the camera off the balloon in 4 of 30
   flights. `last_debug_` exposes a_fwd / v_des_eff / tilt references / `for_excess`
   (d69-73 of the debug stream).
+- Axial push along the sight line (`controller.axial_along_los`, on in the profile; "P12" of
+  `doc/leso_dev_plan.md`): toward a target above the craft a positive `a_fwd` is split over the
+  3-D sight line - `a_fwd*cos(los_el)` along its azimuth, `a_fwd*sin(los_el)` added to `a_z`
+  before its slew - so the craft accelerates up the straight line it starts on: the approach is
+  from below, the sight line keeps its elevation, and the thrust axis sits
+  `atan(g*cos(el)/(a_fwd + g*sin(el)))` off it (set by gravity: a harder push points closer).
+  A brake stays horizontal; a target below is not split. In the launch quarantine the two climb
+  bounds hold the cascade on the line's climb rate with no lead. The profile flies it with
+  `controller.axial_speed_floor_frac` 0.9 (one speed-floor level in place of the scene-adaptive
+  0.88/0.82/0.8; 0.8 until the thrust-axis drag feed-forward went in - see the next bullet),
+  `turn_radius_cap_factor` 1.0, `terminal_speed_floor` 30 with its range gate at 44 m, `v_des` 30,
+  `K_fwd` 2.5, and `arrival_axial_margin` 0 (that cap limited the craft's OWN speed against its
+  climb and brought it to a stand-off against a target receding at 4 m/s). Do not add a
+  climb-rate term (K_az x (v_h tan(el) - v_z)) under the elevation law: it is pure pursuit in the
+  vertical plane and took the lead out (pre-strike miss 0.06 -> 0.27 m). Tests:
+  `test/controller_axial_along_los_test.cpp`, `test/interceptor_node_startup_test.py` (the node
+  itself starts on the profile - a format literal placed after the comma once segfaulted every
+  flight of a batch while the controller tests passed).
+- Thrust-axis drag feed-forward (`controller.axis_drag_coeff`; "P13" of `doc/leso_dev_plan.md`):
+  the drag along the body up axis is quadratic in the craft's own speed along it - in AirSim the
+  propeller discs, 0.0396 x v_up^2 m/s^2, 79 % of the plant's 45.5 m/s^2 at 30 m/s - and the
+  accelerometer reports the specific force net of it, so at speed the laws' acceleration commands
+  were not delivered while most of the thrust went unused (the "0.71 x commanded thrust" reading;
+  the rotor chain itself delivers 1:1 - there is nothing to recalibrate). The thrust MAGNITUDE now
+  adds coeff x v_up x |v_up|, v_up = ownship velocity along the MEASURED body up axis; attitude
+  reference and stored commands are untouched. The coefficient is the plant's own: the AirSim
+  mission script writes the simulator's (`SIM_AXIS_DRAG_COEFF`, in the static test's
+  `MISSION_WRITES` allow-list), the profile carries the vehicle's 0 (not identified). It delivers
+  the command only up to the plant's full thrust: with the feed-forward on, a 0.8 speed-floor
+  level (a 12.9 m/s^2 push) asked for more than the 10-20 m/s^2 left over the drag at 25-30 m/s
+  of closure, the thrust axis went to 45-55 deg and saturated, and 4 of 5 launcher flights passed
+  0.8-1.9 m low; at 0.9 (a 7.4 m/s^2 push) nothing saturated outside the steep geometry. Judge the
+  plant by (IMU specific force along the axis + coeff x v_up^2) against the command, never by
+  |a| / command. Test: `test/controller_axis_drag_test.cpp`.
 - Node plumbing: `leso.*` parameters -> `leso::LesoParams` -> `leso_.setParams(p)`, which
   MUST run after every `p.*` assignment. **`declare_parameter` defaults override the struct
   defaults** whenever a profile omits a key — keep them equal
@@ -301,12 +335,13 @@ the implementation (section 0 is the current state; "P6" ... "P11" the dated rec
   `test/controller_scale_free_test.cpp`): every range gate reads the
   scale-free range - turn-radius cap, terminal tilt relax, arrival envelope, the quarantine
   law's APN and decay - and no pixel threshold gates anything: the terminal speed floor's
-  gate is `controller.terminal_speed_range` (34 m) in place of 40 px; the image speed cap is
+  gate is `controller.terminal_speed_range` (44 m) in place of 40 px; the image speed cap is
   `controller.visual_speed_slope x R_sf` (the pixel gain is not derived); the dither and the
   target-axial feed-forward (both of the IMM-UKF's scale) are off. While no range is in hand
   - the observer's launch quarantine, or none measured since - the speed demand is capped at
-  `controller.quarantine_speed_ceiling` (18 m/s) and the caps wait; the quarantine's axial law
-  runs at the 0.88 speed floor (the level every recorded dash flies at).
+  `controller.quarantine_speed_ceiling` (20 m/s) and the caps wait; the axial law's speed
+  floor is `controller.axial_speed_floor_frac` (0.9 in the profile; 0 = the law's scene-adaptive
+  0.88 / 0.82 / 0.8).
 - **Accuracy, and what it costs** (flights and recordings of 2026-12-21; `doc/leso_dev_plan.md`
   "P8"): `R_sf / R` is `(Vc_own / Vc_true) / (eta / eta_true)`. Median by true range on the
   acceptance and fast geometries: 0.75-0.92 at 80-35 m, 1.05-1.09 at 25-8 m, and 1.5 at
