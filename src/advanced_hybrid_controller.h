@@ -437,8 +437,9 @@ public:
     // well below its demand while most of the plant's thrust is unused. The thrust command adds
     // coeff x v_up x |v_up| - v_up is the ownship velocity along the measured body up axis - so
     // the commanded acceleration is delivered up to the plant's full thrust. The coefficient is
-    // the plant's own; not identified on the vehicle (0 there). The drag along the body's other
-    // axes is left to the feedback loops (a tenth of the axis coefficient in AirSim).
+    // the plant's own: the simulator's follows from its drag model (the mission script writes it),
+    // the vehicle's is computed from its geometry as a lower bound (the profile's). The drag along
+    // the body's other axes is left to the feedback loops (a tenth of the axis coefficient in AirSim).
     double axis_drag_coeff_ = 0.0;
     // Heading-rate limit (rad/s), 0 = only max_body_rate_. The pitch-only camera yaws with the
     // body, so the heading channel's P-law turns a bearing error into an image sweep the

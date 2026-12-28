@@ -256,9 +256,15 @@ interceptor_node_relative_imm_ukf:
       axial_speed_floor_frac: 0.9
       # (m/s^2)/(m/s)^2, the airframe's aerodynamic drag along its up axis, quadratic in the craft's own speed
       # along that axis: the thrust command adds coeff * v_up * |v_up| so that the commanded acceleration is
-      # delivered up to the plant's full thrust. The airframe's own value (the simulator's is written by the
-      # mission script); 0 = none
-      axis_drag_coeff: 0.0
+      # delivered up to the plant's full thrust. The airframe's own value; 0 = none. An estimate for the
+      # terminal phase (full throttle, 20-30 m/s along the axis) at the flight site's air density: rotor
+      # models put the loss there at 0.03-0.05 and the craft's own axial-flight record gives the same at its
+      # low end; the estimate takes that low end on purpose. The bare geometric drag of the four propeller
+      # discs is the lower bound, 0.019 at sea-level density: (body top area 0.065 x 0.065 m + 4 rotors x
+      # disc area pi x 0.1778^2 / 4) x (1.3/4) / 2 x 1.225 kg/m^3 / 1.067 kg. A coefficient above the true
+      # loss over-thrusts (the craft accelerates along its axis faster than commanded); one below it only
+      # leaves speed to the axial law's feedback. The simulator's own value is written by the mission script.
+      axis_drag_coeff: 0.028
       K_az: 4.0  # vertical-speed tracking gain a_z = K_az*(v_z_desired - v_z)
       # Optional vertical stopping envelope: v*delay + v^2/(2*accel) <= |dz|; zero acceleration disables it.
       vertical_brake_accel: 0.0  # m/s^2; 0 = fly-through interception, no vertical stop before contact

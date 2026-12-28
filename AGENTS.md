@@ -309,7 +309,15 @@ the implementation (section 0 is the current state; "P6" ... "P11" the dated rec
   adds coeff x v_up x |v_up|, v_up = ownship velocity along the MEASURED body up axis; attitude
   reference and stored commands are untouched. The coefficient is the plant's own: the AirSim
   mission script writes the simulator's (`SIM_AXIS_DRAG_COEFF`, in the static test's
-  `MISSION_WRITES` allow-list), the profile carries the vehicle's 0 (not identified). It delivers
+  `MISSION_WRITES` allow-list), the profile carries the vehicle's own: 0.028, an estimate for the
+  terminal phase (full throttle, 20-30 m/s along the axis) at the LOW end of the band the rotor
+  models give (0.03-0.05; the craft's one axial-flight record lands there too) - kept low on
+  purpose: a coefficient above the true loss over-thrusts, one below it only leaves speed to the
+  axial law's feedback. The same drag model with the bare discs is its lower bound: 0.0193 (four
+  7 inch discs and the body top face at 1.225 kg/m^3 on 1.067 kg); a spinning rotor loses more
+  thrust in axial flight than a solid disc of its size loses to drag (that record: 1.6-2.3x the
+  geometric value at 8 m/s). Do not switch the simulator to its purely geometric drag
+  (0.0103): the simulator's rotor drag factor 4 is the realistic one ("P14"). It delivers
   the command only up to the plant's full thrust: with the feed-forward on, a 0.8 speed-floor
   level (a 12.9 m/s^2 push) asked for more than the 10-20 m/s^2 left over the drag at 25-30 m/s
   of closure, the thrust axis went to 45-55 deg and saturated, and 4 of 5 launcher flights passed

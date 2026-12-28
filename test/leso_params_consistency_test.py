@@ -659,8 +659,9 @@ class LesoParamsConsistencyTest(unittest.TestCase):
     def test_axis_drag_coeff(self):
         """controller.axis_drag_coeff: the plant's aerodynamic drag along the body up axis, fed
         forward into the thrust magnitude. The coefficient is the PLANT's own: the profile carries
-        the real machine's, not identified (0 = none), and the AirSim mission writes the simulator
-        plant's (test_profile_matches_airsim_mission's allow-list). A controller member, not a
+        the real machine's estimate (above the lower bound its geometry gives) and the AirSim mission
+        writes the simulator plant's, both through the simulator's drag model
+        (test_profile_matches_airsim_mission's allow-list). A controller member, not a
         LesoParams one, so the declared default is pinned against the controller's own here, with
         the forwarding, the validation and the record (a --param that reports on while the member
         is off is the failure this guards)."""
@@ -697,9 +698,29 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         if MISSION_SCRIPT.is_file():
             params = dict(leaves(yaml.safe_load(YAML.read_text())
                                  ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
-            self.assertEqual(params.get(name), 0.0, "the profile carries the real machine's coefficient: not identified, none")
+            # Both go through the simulator's drag model (cosys-airsim MultiRotorPhysicsBody::dragFactorUnit),
+            # per unit mass along the up axis: (body top area + rotors x disc area x rotor drag factor) x
+            # (1.3/4) / 2 x air density / mass. The simulator counts each disc four times over (its rotor
+            # drag factor). The profile's is the real machine's estimate for the terminal phase (full
+            # throttle, 20-30 m/s along the axis): the low end of the band the rotor models give (0.03-0.05),
+            # where the craft's own axial-flight record lies too - kept low on purpose, since a coefficient
+            # above the true loss over-thrusts and one below it only leaves speed to the axial law's
+            # feedback. The same formula with the bare discs is that estimate's lower bound (a spinning
+            # rotor loses more thrust in axial flight than a solid disc of its size loses to drag).
+            def up_axis_coeff(diameter, rotors, body_top, mass, disc_factor=1.0, rho=1.225):
+                return (body_top + rotors * math.pi * diameter ** 2 / 4 * disc_factor) * (1.3 / 4) / 2 * rho / mass
+
+            propeller = 0.1778        # m, the 7 inch HQ 7x4x3 the bridge's vehicle profile names
+            body_top = 0.065 * 0.065  # m^2, the simulator's body box stands in for the undocumented footprint
+            lower_bound = up_axis_coeff(propeller, 4, body_top, 1.067)
+            self.assertEqual(params.get(name), 0.028,
+                             "the profile carries the real machine's coefficient: the low end of the rotor models' band")
+            self.assertGreater(params[name], lower_bound,
+                               "above the bare-disc lower bound its geometry gives (%.4f at sea-level density)" % lower_bound)
             mission = mission_profile(MISSION_SCRIPT.read_text())
-            self.assertEqual(mission.get(name), 0.0396, "the AirSim mission writes the simulator plant's coefficient")
+            self.assertAlmostEqual(mission.get(name), up_axis_coeff(propeller, 4, body_top, 2.0, disc_factor=4.0),
+                                   delta=0.03996 * 0.01, msg="the AirSim mission writes the simulator plant's coefficient")
+            self.assertLess(params[name], mission[name], "the vehicle's estimate is below the simulator's coefficient")
 
     def test_mission_profile_guard_sees_every_write_form(self):
         """The guard above is only as good as its reader: each way of writing a tuning value into the

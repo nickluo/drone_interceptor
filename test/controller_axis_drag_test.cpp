@@ -42,7 +42,8 @@ namespace
     constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
     constexpr double INF = std::numeric_limits<double>::infinity();
     // (m/s^2)/(m/s)^2 along the body up axis: the simulator plant's coefficient (four 0.1778 m
-    // propeller discs and the body's top and bottom faces at the drag factor 1.3/4, per unit mass)
+    // rotor discs, each counted four times over by the simulator's rotor drag factor, and the
+    // body's top and bottom faces at the drag factor 1.3/4, per unit mass)
     constexpr double COEFF = 0.0396;
     // m/s^2, the simulator plant's full thrust: 4 x 22.76 N on 2 kg, times the air density ratio
     constexpr double T_MAX = 44.96;

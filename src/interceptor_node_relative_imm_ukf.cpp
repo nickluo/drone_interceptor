@@ -238,7 +238,8 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.axial_speed_floor_frac", 0.0);
     // The plant's aerodynamic drag along the body up axis, (m/s^2)/(m/s)^2: the thrust command adds
     // coeff x v_up x |v_up| (see AdvancedHybridController::set_axis_drag_coeff). The plant's own
-    // value - the simulator's is written by the mission script; not identified on the vehicle. 0 = none.
+    // value - the simulator's is written by the mission script, the vehicle's comes from its geometry
+    // (the profile's, a lower bound). 0 = none.
     this->declare_parameter<double>("controller.axis_drag_coeff", 0.0);
     this->declare_parameter<double>("radar.motion_gate_factor", 3.0); // widens the bbox-radar LOS gate for moving targets: bearing_tol += this * v_perp * delay / r
     this->declare_parameter<double>("controller.lateral_decay_floor", 0.4);  // Fix D: close-range a_lat floor
