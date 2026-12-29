@@ -42,29 +42,25 @@ namespace
     const double NaN = std::numeric_limits<double>::quiet_NaN();
 
     // The controller as the node configures it for the AirSim interceptor profile (the rail exit
-    // test's flight_controller()), with the launch boost configured but never armed and no dither:
-    // the axial and vertical channels alone shape the commands here.
+    // test's flight_controller()), with the launch boost configured but never armed: the axial and
+    // vertical channels alone shape the commands here.
     AdvancedHybridController flight_controller()
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, 60.0, 65.0, HALF_V, HALF_H, 0.65, 12.0, true,
-                                   M_PI / 2.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+        AdvancedHybridController c(5.0, 5.0, 60.0, 65.0, HALF_V, HALF_H, 0.65, 12.0, true,
+                                   M_PI / 2.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_a_z_slew(20.0);
-        c.set_lateral_decay_floor(0.4);
-        c.set_lat_decay_start(25.0);
         c.set_gimbal(true);
         c.set_g(9.80665);
         c.set_vertical_climb(V_CLIMB, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(1.5, K_AZ, A_Z_LIMIT, 0.0, 0.3, 15.0, 80.0);
+        c.set_guidance_tuning(1.5, K_AZ, A_Z_LIMIT);
         c.set_range_smooth_tc(0.3);
         c.set_apn_gain(0.6, 40.0);
         c.set_vertical_braking(0.0, 0.5);
         c.set_terminal_arrival(1.4, 35.0);
         c.set_arrival_axial_cap(0.0, 4.0);
-        c.set_visual_speed_gain(2000.0, 11.0);
-        c.set_terminal_speed_floor(12.0, 40.0, 0.6);
+        c.set_terminal_speed_floor(12.0, 0.6);
         c.set_turn_radius_cap_factor(0.8);
         c.set_axial_deadband(0.05);
-        c.set_motion_gate_factor(1.0);
         c.set_lateral_tilt_attenuation(65.0, 85.0);
         c.set_lateral_bank_attenuation(20.0, 45.0);
         c.set_gimbal_window(20.0, 0.5);
@@ -101,6 +97,10 @@ namespace
         const Eigen::Vector3d relative(s.r_xy, 0.0, s.dz);
         const double los_el = std::atan2(s.dz, s.r_xy);
         LesoInput leso;
+        // the geometric range handed below is in hand (the node has a scale-free one only once
+        // the observer is active; the laws are the same code): the speed caps and the terminal
+        // floor read it, as they do for the craft this flies
+        leso.range_valid = true;
         if (s.elevation_pn) {
             leso.active = true;
             leso.vertical_pn = true;
@@ -109,9 +109,9 @@ namespace
         }
         const Eigen::Vector3d v_own = s.has_own_velocity ? Eigen::Vector3d(s.v_xy, s.v_lat, s.v_z)
                                                          : Eigen::Vector3d(NaN, NaN, NaN);
-        (void)c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
+        (void)c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative,
                                 los_el, t, s.v_fwd_body < 0.0 ? std::max(s.v_xy, 0.0) : s.v_fwd_body,
-                                0.0, s.v_z, 0.0, 0.0, Eigen::Vector3d::Zero(), los_el, false, false, leso, v_own);
+                                s.v_z, 0.0, Eigen::Vector3d::Zero(), los_el, leso, v_own);
         return c.last_debug_.a_z;
     }
 

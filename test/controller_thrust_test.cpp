@@ -11,12 +11,12 @@ namespace
     AdvancedHybridController controller(bool fov = true)
     {
         const double half_v = std::atan((960.0 / 1536.0) * std::tan(36.0 * M_PI / 180.0));
-        AdvancedHybridController c(3.5, 5.0, 5.0, 20.0, 65.0, half_v,
+        AdvancedHybridController c(5.0, 5.0, 20.0, 65.0, half_v,
                                    36.0 * M_PI / 180.0, 0.65, 12.0, fov,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_gimbal(true);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);
+        c.set_guidance_tuning(2.0, 4.0, 12.0);
         return c;
     }
 
@@ -26,8 +26,7 @@ namespace
     {
         const Eigen::Vector3d relative(30.0, 0.0, dz);
         const double elevation = std::atan2(dz, 30.0);
-        return c.compute_control(rotation, 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
-                                 elevation, time, 0.0, 35.0, vz, 0.0, 0.0,
+        return c.compute_control(rotation, 0.0, 0.0, relative, elevation, time, 0.0, vz, 0.0,
                                  Eigen::Vector3d::Zero(), elevation + offset);
     }
 }
@@ -93,12 +92,13 @@ int main()
 
     // ---- 2026-11-08 orbit-intercept regression: bank-keyed lateral taper --------------------
     // A banked body must lose LATERAL guidance authority: with a single-axis gimbal the
-    // rolled image derotation injects false azimuth (err ~ j*sin(roll)); PN chasing it
-    // deepens the bank and the loop ran away on 2026-11-08 orbit-intercept runs (roll to
-    // -74 deg, rates saturated, target walked out of the FOV). Differential test: the
-    // roll-rate response to a measured bearing rate (los_rate) at 50 deg of bank must
-    // nearly vanish (taper zero past a_lat_bank_end_=45 deg), while a level body keeps
-    // the full lateral response; 25 deg of bank keeps a reduced response.
+    // rolled image derotation injects false azimuth (err ~ j*sin(roll)); the bearing-rate
+    // law chasing it deepens the bank and the loop ran away on 2026-11-08 orbit-intercept
+    // runs (roll to -74 deg, rates saturated, target walked out of the FOV). Differential
+    // test: the roll-rate response to a measured bearing rate (los_rate) at 50 deg of bank
+    // must nearly vanish (taper zero past a_lat_bank_end_=45 deg), while a level body keeps
+    // the full lateral response; 25 deg of bank keeps a reduced response. The law runs as in
+    // a mission's launch quarantine, no scale-free range in hand (the observer inactive).
     // The 20..45 window checked first is the header's (and the frozen harness profile's);
     // the vehicle profile flies 45/60 since 2026-12-17 (checked below): full authority to
     // 45 deg of bank, the taper's zero kept at the 60 deg the real loop ran away past.
@@ -117,13 +117,11 @@ int main()
             auto quiet = controller();
             quiet.set_lateral_bank_attenuation(start_deg, end_deg);
             const auto cmd_quiet = quiet.compute_control(
-                rotation, 0.0, 0.0, rel, Eigen::Vector3d::Zero(), el, 0.0, 0.0, 35.0,
-                0.0, 0.0, 0.0, Eigen::Vector3d::Zero(), el);
+                rotation, 0.0, 0.0, rel, el, 0.0, 0.0, 0.0, 0.0, Eigen::Vector3d::Zero(), el);
             auto tracking = controller();
             tracking.set_lateral_bank_attenuation(start_deg, end_deg);
             const auto cmd_track = tracking.compute_control(
-                rotation, 0.0, 0.0, rel, Eigen::Vector3d::Zero(), el, 0.0, 0.0, 35.0,
-                0.0, 0.0, bearing_rate, Eigen::Vector3d::Zero(), el);
+                rotation, 0.0, 0.0, rel, el, 0.0, 0.0, 0.0, bearing_rate, Eigen::Vector3d::Zero(), el);
             return std::abs(cmd_track[1] - cmd_quiet[1]);
         };
         const double level_response = lateral_response(Eigen::Matrix3d::Identity());
@@ -172,12 +170,12 @@ int main()
     // is exercised where it still binds - the field-of-regard limit - in
     // controller_gimbal_window_test.)
     auto uncapped = controller();
-    uncapped.set_guidance_tuning(10.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);
+    uncapped.set_guidance_tuning(10.0, 4.0, 12.0);
     const Eigen::Vector3d behind(-30.0, 0.0, -10.0);
     const double el_behind = std::atan2(-10.0, 30.0);
     const auto behind_cmd = uncapped.compute_control(
-        Eigen::Matrix3d::Identity(), 0.0, M_PI, behind, Eigen::Vector3d::Zero(), el_behind,
-        0.0, 0.0, 35.0, 0.0, 0.0, 0.0, Eigen::Vector3d::Zero(), el_behind);
+        Eigen::Matrix3d::Identity(), 0.0, M_PI, behind, el_behind,
+        0.0, 0.0, 0.0, 0.0, Eigen::Vector3d::Zero(), el_behind);
     require(std::isfinite(behind_cmd[0]) && behind_cmd[0] >= 1.99 && behind_cmd[0] < 50.0,
             "an uncapped nose-up demand must leave a finite, bounded thrust");
     require(std::abs(uncapped.last_debug_.tilt_fwd_raw + 65.0 * M_PI / 180.0) < 0.5 * M_PI / 180.0,
@@ -201,8 +199,7 @@ int main()
     const auto tick = [](AdvancedHybridController &c, double t, double rx) {
         const Eigen::Vector3d rel(rx, 0.0, -10.0);
         const double el = std::atan2(-10.0, 30.0);
-        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, rel,
-                                 Eigen::Vector3d::Zero(), el, t, 0.0, 35.0, 0.0, 0.0, 0.0,
+        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, rel, el, t, 0.0, 0.0, 0.0,
                                  Eigen::Vector3d::Zero(), el);
     };
     tick(clean_run, 0.0, 30.0);

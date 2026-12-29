@@ -1,9 +1,9 @@
-// The leso backend's scale-free relative vector and speed laws (2026-12-21; LesoInput::range_valid
-// in src/advanced_hybrid_controller.h). With guidance.backend = leso the node hands
-// the controller a relative vector whose direction is the measured line of sight and whose magnitude
-// is the scale-free range (ownship closing speed / optical expansion), or leso::kRangeUnknown along
-// the sight line while none is in hand. No pixel threshold gates anything geometric on that backend,
-// so the command does not depend on the box size; the range-keyed laws read the scale-free range
+// The scale-free relative vector and speed laws (2026-12-21; LesoInput::range_valid in
+// src/advanced_hybrid_controller.h). The node hands the controller a relative vector whose
+// direction is the measured line of sight and whose magnitude is the scale-free range (ownship
+// closing speed / optical expansion), or leso::kRangeUnknown along the sight line while none is in
+// hand. No pixel threshold gates anything geometric (the box size is not an input of the law), so
+// the command does not depend on the target's width; the range-keyed laws read the scale-free range
 // when it is trusted, and the launch-phase speed law applies while it is not.
 //
 // g++ -std=c++17 -O1 -I/usr/include/eigen3 test/controller_scale_free_test.cpp -o /tmp/csft && /tmp/csft
@@ -44,18 +44,18 @@ namespace
     const double NaN = std::numeric_limits<double>::quiet_NaN();
 
     // The controller as the node configures it for the vehicle profile (a level craft, a target on
-    // the +x axis), with the leso backend's three range-law settings.
+    // the +x axis), with its three range-law settings.
     AdvancedHybridController vehicle(double v_des = 40.0, double cap_factor = 0.5)
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, v_des, 65.0, HALF_V,
+        AdvancedHybridController c(5.0, 5.0, v_des, 65.0, HALF_V,
                                    36.0 * DEG, 0.65, 12.0, true,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_g(G);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(K_FWD, 4.0, 25.0, 0.1, 0.3, 15.0, 80.0);
+        c.set_guidance_tuning(K_FWD, 4.0, 25.0);
         c.set_terminal_arrival(1.4, 35.0);
         c.set_arrival_axial_cap(0.0, 4.0);
-        c.set_terminal_speed_floor(12.0, 40.0, 0.6);
+        c.set_terminal_speed_floor(12.0, 0.6);
         c.set_turn_radius_cap_factor(cap_factor);
         c.set_axial_deadband(0.05);
         c.set_lateral_tilt_attenuation(65.0, 85.0);
@@ -63,19 +63,17 @@ namespace
         c.set_max_yaw_rate(0.15);
         c.set_range_smooth_tc(0.3);
         c.set_apn_gain(0.6, 40.0);
-        c.set_visual_speed_gain(0.0, 11.0);                       // the profile's image cap floor (px form off)
-        c.set_scale_free_speed_laws(SLOPE, 18.0, 34.0);
+        c.set_scale_free_speed_laws(SLOPE, 11.0, 18.0, 34.0);     // the profile's image cap floor (11 m/s)
         return c;
     }
 
-    // One tick of the leso backend: the craft level, flying at v_fwd along the sight line, the
-    // target on the +x axis at the scale-free range (kRangeUnknown while there is none).
+    // One tick: the craft level, flying at v_fwd along the sight line, the target on the +x axis
+    // at the scale-free range (kRangeUnknown while there is none).
     struct Frame {
         double range = 50.0;
         bool valid = true;
         bool active = true;            // the observer out of its launch quarantine
         double v_fwd = 10.0;
-        double bbox = 40.0;            // px
         double los_rate = 0.0;
         // (set by name) hand `range` as the magnitude although there is no valid range: the
         // flag, not the magnitude, is what the laws read
@@ -85,7 +83,6 @@ namespace
     std::vector<double> tick(AdvancedHybridController &c, double t, const Frame &f)
     {
         LesoInput in;
-        in.backend = true;
         in.active = f.active;
         in.range_valid = f.valid;
         in.vertical_pn = f.active;
@@ -94,9 +91,9 @@ namespace
         in.lam_el = 0.0;
         in.pn_n = 5.0;
         const Eigen::Vector3d relative(((f.valid || f.raw_magnitude) ? f.range : leso::kRangeUnknown), 0.0, 0.0);
-        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
-                                 0.0, t, f.v_fwd, f.bbox, 0.0, 0.0, f.los_rate, Eigen::Vector3d::Zero(),
-                                 NaN, false, false, in, Eigen::Vector3d(f.v_fwd, 0.0, 0.0));
+        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative,
+                                 0.0, t, f.v_fwd, 0.0, f.los_rate, Eigen::Vector3d::Zero(),
+                                 NaN, in, Eigen::Vector3d(f.v_fwd, 0.0, 0.0));
     }
 
     double turn_cap(double range, double factor = 0.5, double tilt_deg = 65.0)
@@ -112,49 +109,25 @@ namespace
 
 int main()
 {
-    const double unknown_cap = leso::kRangeUnknown;
-
-    // ---- 1. the command does not depend on the box size --------------------------------------
-    // the same sight line, range and speed with boxes 8, 40 and 200 px wide: in the quarantine
-    // (legacy law, unknown range), in the quarantine with a valid range, and engaged
+    // ---- 1. finite commands in every state of the range --------------------------------------
+    // in the quarantine (the bearing-rate law, unknown range), in the quarantine with a valid
+    // range, and engaged, with the sight line turning
     for (const Frame base : {Frame{60.0, false, false, 10.0}, Frame{60.0, true, false, 10.0},
                              Frame{50.0, true, true, 10.0}, Frame{20.0, true, true, 12.0}}) {
-        std::vector<double> first;
-        for (double bbox : {8.0, 40.0, 200.0}) {
-            AdvancedHybridController c = vehicle();
-            Frame f = base;
-            f.bbox = bbox;
-            f.los_rate = 0.05;
-            std::vector<double> last;
-            for (int i = 0; i < 120; ++i)
-                last = tick(c, i * 0.01, f);
-            require(finite4(last), "1: finite commands");
-            if (first.empty())
-                first = last;
-            else
-                require(last == first, "1: the command is the same for boxes 8, 40 and 200 px wide");
-        }
-    }
-    // ...and not on the legacy pixel gain either: with the px form configured (the imm_ukf
-    // backend's) the leso backend's command is the same
-    {
-        std::vector<double> a, b;
-        AdvancedHybridController ca = vehicle(), cb = vehicle();
-        cb.set_visual_speed_gain(2000.0, 11.0);
-        Frame f = Frame{20.0, true, true, 12.0, 600.0};      // 600 px: the px cap would be 3.3 m/s
-        for (int i = 0; i < 150; ++i) {
-            a = tick(ca, i * 0.01, f);
-            b = tick(cb, i * 0.01, f);
-        }
-        near(ca.last_debug_.v_des_eff, 12.0, 1e-9, "1: the terminal floor holds (the px form would cap at 11)");
-        require(a == b, "1: a configured pixel gain does not reach the leso backend");
+        AdvancedHybridController c = vehicle();
+        Frame f = base;
+        f.los_rate = 0.05;
+        std::vector<double> last;
+        for (int i = 0; i < 120; ++i)
+            last = tick(c, i * 0.01, f);
+        require(finite4(last), "1: finite commands");
     }
 
     // ---- 2. the launch phase: the range is not (yet) trusted ---------------------------------
     // no valid range, observer in its quarantine: the speed demand is the quarantine ceiling, not v_des
     {
         AdvancedHybridController c = vehicle();
-        Frame f = Frame{50.0, false, false, 10.0, 40.0};
+        Frame f = Frame{50.0, false, false, 10.0};
         std::vector<double> cmd;
         for (int i = 0; i < 150; ++i)
             cmd = tick(c, i * 0.01, f);
@@ -169,7 +142,7 @@ int main()
         near(c20.last_debug_.v_des_eff, 18.0, 1e-12, "2: ...also with v_des 20");
         // no launch ceiling configured: the cruise ceiling alone
         AdvancedHybridController c0 = vehicle();
-        c0.set_scale_free_speed_laws(SLOPE, 0.0, 34.0);
+        c0.set_scale_free_speed_laws(SLOPE, 11.0, 0.0, 34.0);
         for (int i = 0; i < 150; ++i)
             tick(c0, i * 0.01, f);
         near(c0.last_debug_.v_des_eff, 40.0, 1e-12, "2: launch ceiling 0: v_des_eff is v_des");
@@ -196,7 +169,7 @@ int main()
     // tick after the gap seeds the axial range EMA again (nothing of the 60 m carries over)
     {
         AdvancedHybridController c = vehicle();
-        Frame f = Frame{60.0, true, true, 10.0, 40.0};
+        Frame f = Frame{60.0, true, true, 10.0};
         for (int i = 0; i < 100; ++i)
             tick(c, i * 0.01, f);
         near(c.last_debug_.v_des_eff, turn_cap(60.0), 1e-9, "2: trusted at 60 m");
@@ -205,7 +178,7 @@ int main()
         for (int i = 100; i < 150; ++i)
             tick(c, i * 0.01, f);
         near(c.last_debug_.v_des_eff, 18.0, 1e-12, "2: half a second without a range: the launch ceiling again");
-        f = Frame{20.0, true, true, 10.0, 40.0};
+        f = Frame{20.0, true, true, 10.0};
         tick(c, 1.5, f);
         near(c.last_debug_.v_des_eff, 12.0, 1e-9,
              "2: the first trusted tick after a short gap seeds the range EMA (no carry from 60 m)");
@@ -216,7 +189,7 @@ int main()
     // terms make - zero for a steady sight line, 2 x LOS rate x closing speed for a turning one
     for (const double rate : {0.0, 0.05}) {
         AdvancedHybridController c = vehicle();
-        Frame f = Frame{50.0, false, false, 10.0, 40.0, rate};
+        Frame f = Frame{50.0, false, false, 10.0, rate};
         for (int i = 0; i < 150; ++i)
             tick(c, i * 0.01, f);
         f.active = true;                                      // the observer takes over; still no range
@@ -234,7 +207,7 @@ int main()
     // in the range term made |atp| ~1e3, and the 0.88 floor for the rest of the flight.)
     {
         AdvancedHybridController c = vehicle();
-        Frame f = Frame{50.0, false, false, 3.0, 40.0, 0.0};
+        Frame f = Frame{50.0, false, false, 3.0, 0.0};
         for (int i = 0; i < 100; ++i)
             tick(c, i * 0.01, f);
         f.los_rate = 0.05;
@@ -251,7 +224,7 @@ int main()
     // have made it 0.82
     {
         AdvancedHybridController c = vehicle();
-        Frame f = Frame{50.0, false, false, 3.0, 40.0, 0.0};
+        Frame f = Frame{50.0, false, false, 3.0, 0.0};
         for (int i = 0; i < 150; ++i)
             tick(c, i * 0.01, f);
         f.active = true;
@@ -264,7 +237,7 @@ int main()
     // the quarantine law's APN acts inside its range gate on the valid scale-free range - a
     // target 20 m off at the launch: as with the gate off, and not as without APN
     {
-        const Frame f = Frame{20.0, true, false, 3.0, 40.0, 0.30};     // 2 x 0.3 x 3 = 1.8 m/s^2
+        const Frame f = Frame{20.0, true, false, 3.0, 0.30};     // 2 x 0.3 x 3 = 1.8 m/s^2
         AdvancedHybridController gated = vehicle(), always = vehicle(), never = vehicle();
         always.set_apn_gain(0.6, 0.0);
         never.set_apn_gain(0.0, 40.0);
@@ -282,7 +255,7 @@ int main()
     }
     // ...without a valid range the gate stays shut and the range term is left out: no APN at all
     {
-        Frame f = Frame{20.0, false, false, 3.0, 40.0, 0.30};          // the same numbers, no valid range
+        Frame f = Frame{20.0, false, false, 3.0, 0.30};          // the same numbers, no valid range
         f.raw_magnitude = true;                                          // (20 m would be inside the gate)
         AdvancedHybridController gated = vehicle(), never = vehicle();
         never.set_apn_gain(0.0, 40.0);
@@ -297,7 +270,7 @@ int main()
     }
     // ...and a valid range 60 m off: outside the gate, no APN
     {
-        const Frame f = Frame{60.0, true, false, 3.0, 40.0, 0.30};
+        const Frame f = Frame{60.0, true, false, 3.0, 0.30};
         AdvancedHybridController gated = vehicle(), never = vehicle();
         never.set_apn_gain(0.0, 40.0);
         double a = 0.0, n = 0.0;
@@ -315,7 +288,7 @@ int main()
         for (double range : {60.0, 50.0, 40.0, 31.0}) {
             AdvancedHybridController c = vehicle();
             AdvancedHybridController c20 = vehicle(20.0);
-            Frame f = Frame{range, true, true, 10.0, 40.0};
+            Frame f = Frame{range, true, true, 10.0};
             for (int i = 0; i < 100; ++i) {
                 tick(c, i * 0.01, f);
                 tick(c20, i * 0.01, f);
@@ -325,7 +298,7 @@ int main()
         }
         // the axial EMA follows a range step by dt / tc
         AdvancedHybridController c = vehicle();
-        Frame f = Frame{50.0, true, true, 10.0, 40.0};
+        Frame f = Frame{50.0, true, true, 10.0};
         for (int i = 0; i < 100; ++i)
             tick(c, i * 0.01, f);
         f.range = 30.0;
@@ -338,27 +311,20 @@ int main()
     {
         const double cap20 = turn_cap(20.0, 0.5, 68.0);
         AdvancedHybridController c = vehicle();
-        Frame f = Frame{20.0, true, true, 10.0, 20.0};       // a 20 px box: below the old 40 px gate
+        Frame f = Frame{20.0, true, true, 10.0};
         for (int i = 0; i < 100; ++i)
             tick(c, i * 0.01, f);
-        near(c.last_debug_.v_des_eff, 12.0, 1e-9, "3: inside 34 m the floor holds the speed at 12 (box 20 px)");
+        near(c.last_debug_.v_des_eff, 12.0, 1e-9, "3: inside 34 m the floor holds the speed at 12");
         AdvancedHybridController shut = vehicle();
-        shut.set_scale_free_speed_laws(SLOPE, 18.0, 18.0);
+        shut.set_scale_free_speed_laws(SLOPE, 11.0, 18.0, 18.0);
         for (int i = 0; i < 100; ++i)
             tick(shut, i * 0.01, f);
         near(shut.last_debug_.v_des_eff, cap20, 1e-9, "3: outside an 18 m gate the cap stands");
         AdvancedHybridController never = vehicle();
-        never.set_scale_free_speed_laws(SLOPE, 18.0, 0.0);
+        never.set_scale_free_speed_laws(SLOPE, 11.0, 18.0, 0.0);
         for (int i = 0; i < 100; ++i)
             tick(never, i * 0.01, f);
         near(never.last_debug_.v_des_eff, cap20, 1e-9, "3: terminal_speed_range 0: the floor never engages");
-        AdvancedHybridController big = vehicle();
-        for (int i = 0; i < 100; ++i) {
-            Frame g = f;
-            g.bbox = 400.0;                                       // a 400 px box: the old gate would say "large"
-            tick(big, i * 0.01, g);
-        }
-        near(big.last_debug_.v_des_eff, 12.0, 1e-9, "3: the box size does not open or shut the gate");
         AdvancedHybridController turning = vehicle();
         Frame g = f;
         g.los_rate = 0.7;                                         // above the 0.6 rad/s condition
@@ -366,12 +332,12 @@ int main()
             tick(turning, i * 0.01, g);
         near(turning.last_debug_.v_des_eff, cap20, 1e-9, "3: a large LOS rate keeps the cap");
     }
-    // the image speed cap is the slope x the scale-free range (the pixel gain is not used)
+    // the image speed cap is the slope x the scale-free range over its floor
     {
         AdvancedHybridController on = vehicle(40.0, 1.0), off = vehicle(40.0, 1.0);
-        off.set_scale_free_speed_laws(0.0, 18.0, 0.0);
-        on.set_scale_free_speed_laws(SLOPE, 18.0, 0.0);
-        Frame f = Frame{6.0, true, true, 10.0, 300.0};      // turn cap 12.06 (68 deg); slope x R = 8.73
+        off.set_scale_free_speed_laws(0.0, 11.0, 18.0, 0.0);
+        on.set_scale_free_speed_laws(SLOPE, 11.0, 18.0, 0.0);
+        Frame f = Frame{6.0, true, true, 10.0};      // turn cap 12.06 (68 deg); slope x R = 8.73
         for (int i = 0; i < 100; ++i) {
             tick(on, i * 0.01, f);
             tick(off, i * 0.01, f);
@@ -384,61 +350,37 @@ int main()
         near(on.last_debug_.v_des_eff, SLOPE * 9.0, 1e-9, "3: the image cap is the slope x the scale-free range");
     }
 
-    // ---- 4. the dither is off on the leso backend, on on the imm_ukf backend -------------------------
+    // ---- 4. the airborne bearing-rate law at one tick ---------------------------------------------
+    // a mission that did not start from rest, the observer in its quarantine, no range: the
+    // lateral command is 2.0 (kQuarantineN) x min(v_des, v_pn_ref) x LOS rate - the craft's own
+    // closing speed (10 m/s here) is the from-rest law's, not this one's - and the APN gate is shut
     {
-        AdvancedHybridController leso = vehicle(), legacy = vehicle();
-        Frame f = Frame{60.0, false, false, 10.0, 20.0, 0.05};
-        double t = 0.17;                                          // the 0.3 Hz dither is not at a zero here
-        std::vector<double> a = tick(leso, t, f);
-        LesoInput in;                                             // the legacy law on the imm_ukf backend
-        const Eigen::Vector3d relative(60.0, 0.0, 0.0);
-        const std::vector<double> b = legacy.compute_control(
-            Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(), 0.0, t, f.v_fwd, f.bbox, 0.0, 0.0,
-            f.los_rate, Eigen::Vector3d::Zero(), NaN, false, false, in, Eigen::Vector3d(f.v_fwd, 0.0, 0.0));
-        near(leso.last_debug_.a_lat, 2.0 * 12.0 * 0.05, 1e-9, "4: leso backend, quarantine: the lateral law without the dither");
-        near(legacy.last_debug_.a_lat, 2.0 * 12.0 * 0.05 + 0.1 * std::sin(2.0 * M_PI * 0.3 * t), 1e-9,
-             "4: imm_ukf backend: the dither is in the lateral command as before");
-        (void)a; (void)b; (void)unknown_cap;
-    }
-
-    // ---- 5. the flags are the leso backend's: the imm_ukf backend ignores them -----------------------
-    {
-        AdvancedHybridController plain = vehicle(), flagged = vehicle();
-        Frame f = Frame{20.0, true, true, 12.0, 60.0, 0.05};
-        const Eigen::Vector3d relative(20.0, 0.0, 0.0);
-        for (int i = 0; i < 100; ++i) {
-            LesoInput untrusted;                                 // backend off: the flags must not matter
-            untrusted.range_valid = false;
-            const std::vector<double> a = plain.compute_control(
-                Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(), 0.0, i * 0.01, f.v_fwd, f.bbox, 0.0,
-                0.0, f.los_rate, Eigen::Vector3d::Zero(), NaN, false, false, LesoInput(), Eigen::Vector3d(f.v_fwd, 0.0, 0.0));
-            const std::vector<double> b = flagged.compute_control(
-                Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(), 0.0, i * 0.01, f.v_fwd, f.bbox, 0.0,
-                0.0, f.los_rate, Eigen::Vector3d::Zero(), NaN, false, false, untrusted, Eigen::Vector3d(f.v_fwd, 0.0, 0.0));
-            require(a == b, "5: imm_ukf backend: range flags off change nothing");
-        }
-        require(plain.last_debug_.v_des_eff == 12.0, "5: imm_ukf backend: the pixel gate still floors the speed (60 px box)");
+        AdvancedHybridController c = vehicle();
+        Frame f = Frame{60.0, false, false, 10.0, 0.05};
+        (void)tick(c, 0.17, f);
+        near(c.last_debug_.a_lat, 2.0 * 12.0 * 0.05, 1e-9,
+             "4: airborne, quarantine: a_lat is kQuarantineN (2.0) x min(v_des, v_pn_ref) x LOS rate");
     }
 
     // ---- 6. the settings are validated ------------------------------------------------------------
     {
         bool threw = false;
         try {
-            vehicle().set_scale_free_speed_laws(-1.0, 18.0, 34.0);
+            vehicle().set_scale_free_speed_laws(-1.0, 11.0, 18.0, 34.0);
         } catch (const std::invalid_argument &) {
             threw = true;
         }
         require(threw, "6: a negative slope is refused");
         threw = false;
         try {
-            vehicle().set_scale_free_speed_laws(SLOPE, NaN, 34.0);
+            vehicle().set_scale_free_speed_laws(SLOPE, 11.0, NaN, 34.0);
         } catch (const std::invalid_argument &) {
             threw = true;
         }
         require(threw, "6: a non-finite ceiling is refused");
         threw = false;
         try {
-            vehicle().set_scale_free_speed_laws(SLOPE, 18.0, -2.0);
+            vehicle().set_scale_free_speed_laws(SLOPE, 11.0, 18.0, -2.0);
         } catch (const std::invalid_argument &) {
             threw = true;
         }
@@ -455,7 +397,6 @@ int main()
         // commanding a_el, the craft level. Returns the thrust command.
         auto steep_thrust = [](AdvancedHybridController &c, double el_deg, double a_el, bool above) {
             LesoInput in;
-            in.backend = true;
             in.active = true;
             in.range_valid = true;
             in.vertical_pn = true;
@@ -466,8 +407,8 @@ int main()
             const double r = 30.0, dz = (above ? 1.0 : -1.0) * r * std::sin(el_deg * DEG);
             const Eigen::Vector3d relative(r * std::cos(el_deg * DEG), 0.0, dz);
             const std::vector<double> out = c.compute_control(
-                Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(), 0.0, 0.5,
-                12.0, 60.0, 0.0, 0.0, 0.02, Eigen::Vector3d::Zero(), NaN, false, false, in,
+                Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, 0.0, 0.5,
+                12.0, 0.0, 0.02, Eigen::Vector3d::Zero(), NaN, in,
                 Eigen::Vector3d(12.0, 0.0, 0.0));
             return out[0];
         };
@@ -499,13 +440,13 @@ int main()
         {
             const auto el_along = [](AdvancedHybridController &c, double t, double a_el) {
                 LesoInput in;
-                in.backend = true; in.active = true; in.range_valid = true; in.vertical_pn = true;
+                in.active = true; in.range_valid = true; in.vertical_pn = true;
                 in.el_along_los = true;
                 in.a_az = 0.0; in.a_el = a_el; in.lam_el = 60.0 * DEG; in.pn_n = 5.0;
                 const Eigen::Vector3d relative(15.0, 0.0, 30.0 * std::sin(60.0 * DEG));
                 return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative,
-                                         Eigen::Vector3d::Zero(), 0.0, t, 12.0, 60.0, 0.0, 0.0, 0.02,
-                                         Eigen::Vector3d::Zero(), NaN, false, false, in,
+                                         0.0, t, 12.0, 0.0, 0.02,
+                                         Eigen::Vector3d::Zero(), NaN, in,
                                          Eigen::Vector3d(12.0, 0.0, 0.0))[0];
             };
             AdvancedHybridController floored = vehicle(), zeroed = vehicle(), plain = vehicle();
@@ -533,6 +474,47 @@ int main()
             }
             require(threw, "7: the floor's elevation gate is validated");
         }
+    }
+
+    // ---- 8. a valid range of exactly zero: what the node's zero-range rule is for -------------------
+    // The observer clamps its scale-free range at 0 while it stays valid (the ownship has closed
+    // past where the target was estimated). Handed to the controller as a valid range, the
+    // terminal arrival law divides by it: with more than 1 m/s on its forward-speed input (the
+    // ownship speed along the camera boresight) the controller throws, and the node's timer
+    // callback does not catch it - that ended the pre-change node on the radar relay. With the
+    // relay off the node's capture latch takes a zero range before the controller is called; a
+    // zero range reaches the controller only where no capture can latch: before the relay's
+    // visual handover and on a re-intercept. There the node hands the controller the range only
+    // while it is positive and kRangeUnknown along the sight line otherwise: the same tick is
+    // then the unknown-range command, bit for bit. The node's own capture latch keeps the zero
+    // range (test/leso_params_consistency_test.py pins where each name is read).
+    {
+        AdvancedHybridController c = vehicle();
+        bool threw = false;
+        try {
+            tick(c, 0.0, Frame{0.0, true, true, 12.0});
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        require(threw, "8: a valid range of exactly zero throws in the terminal arrival law");
+        // the node's rule, said through the tick helper: the magnitude is kRangeUnknown and the
+        // flag is off - the command is the one of a tick that never had a range
+        AdvancedHybridController guarded = vehicle(), unknown = vehicle();
+        const std::vector<double> a = tick(guarded, 0.0, Frame{0.0, false, true, 12.0});
+        const std::vector<double> b = tick(unknown, 0.0, Frame{50.0, false, true, 12.0});
+        require(finite4(a), "8: finite commands once the zero range is handed over as no range");
+        require(a == b, "8: the command is the unknown-range command, bit for bit");
+        // at or below the forward speed the arrival law asks for, the zero range does not throw:
+        // the controller then runs its range-keyed laws on a zero magnitude (not the unknown-range
+        // command) - which is why the node's rule does not wait for the forward speed
+        AdvancedHybridController slow = vehicle(), slow_unknown = vehicle();
+        const std::vector<double> s = tick(slow, 0.0, Frame{0.0, true, true, 0.5});
+        const std::vector<double> u = tick(slow_unknown, 0.0, Frame{50.0, false, true, 0.5});
+        require(finite4(s), "8: no throw at or below 1 m/s of forward speed");
+        require(s != u, "8: below the throw's forward-speed gate the zero range still changes the command: the range-keyed laws read the zero magnitude");
+        // and a range that is merely small is still a range: 1 mm is handed over as it is
+        AdvancedHybridController tiny = vehicle();
+        require(finite4(tick(tiny, 0.0, Frame{0.001, true, true, 12.0})), "8: a small positive range is a range");
     }
 
     std::printf("controller_scale_free_test: PASS (%d checks)\n", checks);

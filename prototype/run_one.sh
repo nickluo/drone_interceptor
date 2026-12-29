@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Verify one interception scenario in the ROS2 sim against the built IMM-UKF node.
+# Verify one interception scenario in the ROS2 sim against the built interceptor node.
 # Launches the node, runs the sim, tears the node down, prints the summary.
-# Usage: ./run_one.sh [nominal|crossing|maneuvering|dropout|noise|wrong_w]
+# Usage: ./run_one.sh [nominal|crossing|maneuvering|dropout|noise]
 # NOTE: set -u is deferred until AFTER sourcing ROS setup.bash — jazzy's setup.bash references
 # unset vars and aborts the whole script under `set -u` before the sim ever runs.
 SCEN="${1:-nominal}"
@@ -15,10 +15,10 @@ set -u
 # use_simulation:=true disables body-rate EMA attenuation (the Python harness has no inner
 # attitude loop; AirSim/real HW need it) and zeroes imu_bias for the harness's bias-free IMU.
 # The node runs on the HARNESS profile (a frozen copy of what
-# config/relative_imm_ukf_params.yaml held before it became the real machine's profile), and so
+# config/interceptor_params.yaml held before it became the real machine's profile), and so
 # does the simulator's image model below - not on the real machine's camera and calibration.
 HARNESS_PARAMS="$PKG/config/harness_params.yaml"
-setsid ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=true \
+setsid ros2 launch drone_interceptor launch_interceptor.py use_simulation:=true \
     parameters:="$HARNESS_PARAMS" >/tmp/node_${SCEN}.log 2>&1 &
 NODEPG=$!
 trap 'kill -TERM -'"$NODEPG"' 2>/dev/null' EXIT

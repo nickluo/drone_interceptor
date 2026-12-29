@@ -17,7 +17,7 @@
 // All five at 0 (the controller's and the node's defaults) leave every command as it was; the
 // three pointing settings act in a ground launch's quarantine alone - not a standing start's (its
 // hover handover keeps the law it has flown on), not once the observer is active, not with
-// controller.ground_launch_pn off, not without the leso backend.
+// controller.ground_launch_pn off.
 //
 // g++ -std=c++17 -O1 -I/usr/include/eigen3 test/controller_launch_quarantine_test.cpp -o /tmp/clq && /tmp/clq
 #include "../src/advanced_hybrid_controller.h"
@@ -54,28 +54,24 @@ namespace
     constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
 
     // The controller as the node configures it for the AirSim interceptor profile, with a boost
-    // whose release the accelerometer shows and no dither.
+    // whose release the accelerometer shows.
     AdvancedHybridController flight_controller()
     {
-        AdvancedHybridController c(3.5, K_ATT, K_YAW, 40.0, 65.0, 0.6, 0.6, 0.65, 12.0, true,
-                                   M_PI / 2.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+        AdvancedHybridController c(K_ATT, K_YAW, 40.0, 65.0, 0.6, 0.6, 0.65, 12.0, true,
+                                   M_PI / 2.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_a_z_slew(20.0);
-        c.set_lateral_decay_floor(0.4);
-        c.set_lat_decay_start(25.0);
         c.set_gimbal(true);
         c.set_g(G);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(1.5, K_AZ, 25.0, 0.0, 0.3, 15.0, 80.0);
+        c.set_guidance_tuning(1.5, K_AZ, 25.0);
         c.set_range_smooth_tc(0.3);
         c.set_apn_gain(0.6, 40.0);
         c.set_vertical_braking(0.0, 0.5);
         c.set_terminal_arrival(1.4, 35.0);
         c.set_arrival_axial_cap(0.0, 4.0);
-        c.set_visual_speed_gain(2000.0, 11.0);
-        c.set_terminal_speed_floor(12.0, 40.0, 0.6);
+        c.set_terminal_speed_floor(12.0, 0.6);
         c.set_turn_radius_cap_factor(0.5);
         c.set_axial_deadband(0.05);
-        c.set_motion_gate_factor(1.0);
         c.set_lateral_tilt_attenuation(65.0, 85.0);
         c.set_lateral_bank_attenuation(45.0, 60.0);
         c.set_gimbal_window(20.0, 0.5);
@@ -149,7 +145,6 @@ namespace
         Eigen::Vector3d v_own = STILL;
         double los_az_err = 0.0;
         double az_bore = NaN;           // NaN: the body's forward axis (boresightAzimuth)
-        bool backend = true;
         bool held_reading = false;      // on the latch (i < 2) the accelerometer reads g cos(tilt), not 9 m/s^2
         double f_axis = NaN;            // NaN: 9 m/s^2 on the latch (i < 2), 30 free - the release is at HELD
     };
@@ -160,20 +155,25 @@ namespace
                               double v_fwd = 3.0)
     {
         LesoInput in = leso;
-        in.backend = f.backend;
+        // the target's range below is in hand (the node has a scale-free one only once the observer
+        // is active; the laws are the same code): the range-keyed laws - the speed caps the axial
+        // channel and with it the attitude reference run on, the APN's gate - read it
+        in.range_valid = true;
+        // the observer's navigation constant, as the node hands it (leso_params_.N): the from-rest
+        // law's N. 3.5, the former controller.N these checks were written against
+        in.pn_n = 3.5;
         const double f_axis = std::isfinite(f.f_axis) ? f.f_axis
                            : (i >= 2) ? 30.0 : (f.held_reading ? G * f.R(2, 2) : 9.0);
         const double az_bore = std::isfinite(f.az_bore) ? f.az_bore : boresightAzimuth(f.R, nullptr);
         const double los_el = std::atan2(target(2), target.head<2>().norm());
-        return c.compute_control(f.R, az_bore, f.los_az_err, target, Eigen::Vector3d::Zero(), los_el, i * 0.01,
-                                 v_fwd, 0.0, f.v_own(2), 0.0, f.los_rate, Eigen::Vector3d::Zero(), f.camera_el,
-                                 false, false, in, f.v_own, f_axis);
+        return c.compute_control(f.R, az_bore, f.los_az_err, target, los_el, i * 0.01,
+                                 v_fwd, f.v_own(2), f.los_rate, Eigen::Vector3d::Zero(), f.camera_el,
+                                 in, f.v_own, f_axis);
     }
 
     LesoInput observer_active(bool vertical_pn = true)
     {
         LesoInput active;
-        active.backend = true;
         active.active = true;
         active.vertical_pn = vertical_pn;
         active.a_el = 0.0;
@@ -260,9 +260,9 @@ namespace
             AdvancedHybridController c = launch(s);
             for (int i = 0; i < 200; ++i) {
                 LesoInput leso;
-                leso.backend = true;
-                c.compute_control(LEVEL, 0.0, 0.0, below, Eigen::Vector3d::Zero(), el_below, i * 0.01, 3.0, 0.0, -14.0,
-                                  0.0, 0.0, Eigen::Vector3d::Zero(), el_below, false, false, leso,
+                leso.range_valid = true;        // the range is in hand, as in tick()
+                c.compute_control(LEVEL, 0.0, 0.0, below, el_below, i * 0.01, 3.0, -14.0,
+                                  0.0, Eigen::Vector3d::Zero(), el_below, leso,
                                   Eigen::Vector3d(8.0, 0.0, -14.0), (i < 2) ? 9.0 : 30.0);
             }
             near(c.last_debug_.a_z, 20.0, 1e-6, "target 45 m below, sinking at 14 m/s: K_az x (-9 - (-14))");
@@ -274,9 +274,9 @@ namespace
         AdvancedHybridController no_velocity = launch(s);
         for (int i = 0; i < 200; ++i) {
             LesoInput leso;
-            leso.backend = true;
-            no_velocity.compute_control(LEVEL, 0.0, 0.0, TARGET, Eigen::Vector3d::Zero(), LOS_EL,
-                                        i * 0.01, 3.0, 0.0, 14.0, 0.0, 0.0, Eigen::Vector3d::Zero(), LOS_EL, false, false,
+            leso.range_valid = true;            // the range is in hand, as in tick()
+            no_velocity.compute_control(LEVEL, 0.0, 0.0, TARGET, LOS_EL,
+                                        i * 0.01, 3.0, 14.0, 0.0, Eigen::Vector3d::Zero(), LOS_EL,
                                         leso, Eigen::Vector3d(NaN, NaN, NaN), (i < 2) ? 9.0 : 30.0);
         }
         near(no_velocity.last_debug_.a_z, 24.0, 1e-6, "no own velocity: no bound");
@@ -360,16 +360,6 @@ namespace
         pn_off_a.set_ground_launch_pn(false);
         pn_off_b.set_ground_launch_pn(false);
         same_commands(pn_off_a, pn_off_b, "controller.ground_launch_pn off: the pointing settings must not act");
-        // without the leso backend (the observer never takes over there)
-        AdvancedHybridController nobe_on = launch(Settings{0.0, 0.0, 0.5, 0.3, 0.7}), nobe_off = launch(OFF);
-        for (int i = 0; i < 60; ++i) {
-            Frame f;
-            f.backend = false;
-            f.los_rate = (i < 10) ? 0.0 : 0.3;
-            f.camera_el = 45.0 * DEG;
-            f.los_az_err = 0.3;
-            require(tick(nobe_on, i, f) == tick(nobe_off, i, f), "without the backend the pointing settings must not act");
-        }
     }
 
     void test_the_lateral_reference_moves_under_the_cap_once_the_boost_ends()
@@ -400,7 +390,7 @@ namespace
         // the forward tilt keeps the common governor: with the lateral cap its reference is the
         // one without it, and its first step after the release (the attitude EMA's: 0.0067 rad
         // here) is past the 0.005 rad the lateral cap's own would have allowed. (0.0096 rad
-        // until 2026-12-21: the leso backend's launch quarantine now runs its axial law at the
+        // until 2026-12-21: the launch quarantine now runs its axial law at the
         // 0.88 speed floor - the level every recorded dash flies -, where a_fwd is
         // K_fwd x (v_des_eff x 0.12 - deadband) = 3.5 m/s^2 on the 25 m/s^2 climb demand.)
         AdvancedHybridController u = launch(OFF), v = launch(Settings{0.0, 0.0, 0.5});
@@ -499,6 +489,7 @@ namespace
     void test_the_geometric_apn_reads_the_filtered_rate_too()
     {
         const Eigen::Vector3d NEAR(24.0, 0.0, 18.0);      // 30 m off, the same elevation as TARGET
+        // N: the from-rest law's navigation constant - the observer's, handed in tick() (LesoInput::pn_n)
         constexpr double N = 3.5, V_PN = 12.0, K_APN = 0.6, RANGE = 30.0, YDOT_TC = 0.8;
         // the measured rate steps from 0 to 0.3 rad/s at the release, closing at 30 m/s. Through
         // the 0.3 s EMA the law's rate is 0.3 x 1/30: under the PN deadband, so the lateral

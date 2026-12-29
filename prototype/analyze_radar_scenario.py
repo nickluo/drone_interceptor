@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Radar-relay before/after metrics for interceptor_node_relative_imm_ukf.
+"""Radar-relay before/after metrics for the interceptor node.
 
 Reads the ROS2 sim CSV (ground truth) + the C++ node log and prints a one-block
-metric summary for speed smoothness, target-width error, and range error. Used to
-quantify the C1/C2 (smoothness), C3 (estimator), C4 (width/range) changes.
+metric summary for speed smoothness and the radar -> vision handover. (Until
+2026-12-28 it also reported the node's target-width lock and its re-anchor: the
+node estimates no width any more.)
 
 Usage:
     analyze_radar_scenario.py <scenario> <dir>
@@ -19,7 +20,6 @@ from pathlib import Path
 
 import numpy as np
 
-TRUE_WIDTH = 1.5  # all radar sim scenarios use target width 1.5 m
 
 
 def read_summary(scen, d):
@@ -44,7 +44,7 @@ def smoothness(csv_path, t_end_radar):
     """Speed smoothness metrics over the radar-only phase (t < t_end_radar).
 
     Returns dict with std/mean groundspeed, accel RMS, jerk RMS, strong-brake count,
-    and the ~0.3 Hz spectral power of the lateral velocity (the dither frequency)."""
+    and the ~0.3 Hz spectral power of the lateral velocity (the band of the lateral weave)."""
     data = np.genfromtxt(csv_path, delimiter=",", names=True)
     t = data["t"]
     pos = np.stack([data["uav_x"], data["uav_y"], data["uav_z"]], axis=1)
@@ -60,7 +60,7 @@ def smoothness(csv_path, t_end_radar):
     accel = np.gradient(spd, dt)                   # forward acceleration (m/s^2)
     jerk = np.gradient(accel, dt)                  # m/s^3
 
-    # Lateral velocity (perpendicular to LOS in the xy plane) — the dither drives this.
+    # Lateral velocity (perpendicular to LOS in the xy plane).
     r_xy = tgt[:, :2] - pos[:, :2]
     r_xy_norm = np.linalg.norm(r_xy, axis=1)
     e_los = np.divide(r_xy, r_xy_norm[:, None], out=np.zeros_like(r_xy),
@@ -68,20 +68,20 @@ def smoothness(csv_path, t_end_radar):
     e_perp = np.stack([-e_los[:, 1], e_los[:, 0]], axis=1)
     v_lat = np.abs(np.einsum("ij,ij->i", vel[:, :2], e_perp))
 
-    # 0.3 Hz power from the lateral-velocity spectrum (dither signature).
+    # 0.3 Hz power from the lateral-velocity spectrum (the weave's band).
     if np.count_nonzero(mask) > 16:
         seg = v_lat[mask] - v_lat[mask].mean()
         if seg.size > 16:
             freqs = np.fft.rfftfreq(seg.size, d=dt)
             spec = np.abs(np.fft.rfft(seg)) ** 2
             band = (freqs > 0.20) & (freqs < 0.40)
-            dither_power = float(spec[band].sum()) if band.any() else float("nan")
+            band_power = float(spec[band].sum()) if band.any() else float("nan")
             total_power = float(spec.sum()) if spec.sum() > 0 else 1.0
-            dither_frac = dither_power / total_power
+            band_frac = band_power / total_power
         else:
-            dither_power = dither_frac = float("nan")
+            band_power = band_frac = float("nan")
     else:
-        dither_power = dither_frac = float("nan")
+        band_power = band_frac = float("nan")
 
     a = accel[mask]
     j = jerk[mask]
@@ -93,38 +93,26 @@ def smoothness(csv_path, t_end_radar):
         "accel_rms": float(np.sqrt((a ** 2).mean())),
         "jerk_rms": float(np.sqrt((j ** 2).mean())),
         "brake_events": int((a < -2.0).sum()),          # strong decelerations
-        "dither_0.3hz_power": dither_power,
-        "dither_0.3hz_frac": dither_frac,
+        "lateral_0.3hz_power": band_power,
+        "lateral_0.3hz_frac": band_frac,
     }
 
 
-def width_error(log_path):
-    """Locked target width from the [HANDOVER] log line; None if no radar width lock fired."""
+def vision_lock(log_path):
+    """The radar -> vision handover from the node's [HANDOVER] line: the validated frames and
+    the span of the run that locked the guidance on vision; None if no lock fired."""
     if not log_path.exists():
         return None
-    txt = log_path.read_text(errors="replace")
-    m = re.search(r"\[HANDOVER\].*?W=([\d.]+)m", txt)
+    m = re.search(r"\[HANDOVER\] Visual lock: (\d+) validated frames over ([\d.]+)s",
+                  log_path.read_text(errors="replace"))
     if not m:
         return None
-    w = float(m.group(1))
-    kept = re.search(r"kept (\d+)/(\d+)", txt)
-    # Post-lock W re-anchor events ([W-REANCHOR]): each carries the corrected W and the sustained
-    # r_vis/r_radar ratio that triggered it. None if the safety net never fired.
-    reanchor = [
-        {"w": float(a), "ratio": float(b)}
-        for a, b in re.findall(r"\[W-REANCHOR\].*?-> W=([\d.]+)m.*?ratio ([\d.]+)", txt)
-    ]
-    return {
-        "w": w,
-        "err": w - TRUE_WIDTH,
-        "kept": int(kept.group(1)) if kept else None,
-        "total": int(kept.group(2)) if kept else None,
-        "reanchor": reanchor,
-    }
+    return {"frames": int(m.group(1)), "span": float(m.group(2))}
 
 
 def range_error(csv_path, log_path, t_end_radar):
-    """Radar-phase range accuracy: node's filtered |r| (from [RADAR] log, ~0.5 s) vs CSV truth.
+    """Radar-phase range accuracy: the radar pair's delay-compensated |r| (from the node's [RADAR]
+    log, ~0.5 s) vs CSV truth.
 
     Restricted to the radar-only phase so the terminal fly-away (where r_est collapses) does
     not dominate. The [RADAR] log is throttle-sampled ~every 0.5 s without per-line timestamps,
@@ -181,21 +169,15 @@ def main():
         print(f"    spd mean={s['spd_mean']:.2f} std={s['spd_std']:.2f} m/s | "
               f"accel_rms={s['accel_rms']:.2f} | jerk_rms={s['jerk_rms']:.1f} m/s^3")
         print(f"    brake_events(dv/dt<-2)={s['brake_events']} | "
-              f"dither 0.3Hz frac={s['dither_0.3hz_frac']:.3f} (power={s['dither_0.3hz_power']:.3g})")
+              f"lateral 0.3Hz frac={s['lateral_0.3hz_frac']:.3f} (power={s['lateral_0.3hz_power']:.3g})")
     else:
         print(f"  [no CSV {csv}]")
 
-    w = width_error(log)
-    if w is None:
-        print(f"  width         : NO radar HANDOVER lock fired (width stayed at guess/froze)")
+    lock = vision_lock(log)
+    if lock is None:
+        print("  handover      : NO visual lock fired (the radar track owned the guidance to the end)")
     else:
-        kt = f"  kept {w['kept']}/{w['total']}" if w["kept"] is not None else ""
-        print(f"  width         : W={w['w']:.3f}m  err={w['err']:+.3f}m (truth {TRUE_WIDTH}){kt}")
-        if w.get("reanchor"):
-            for ra in w["reanchor"]:
-                print(f"    [W-REANCHOR] -> W={ra['w']:.3f}m  ratio={ra['ratio']:.2f}")
-        else:
-            print(f"    reanchor     : none fired")
+        print(f"  handover      : visual lock on {lock['frames']} validated frames over {lock['span']:.1f}s")
     print()
 
 

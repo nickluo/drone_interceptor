@@ -24,7 +24,7 @@ colcon build --packages-select apm_bridge drone_interceptor
 ```
 
 (YAML 以符号链接安装(2026-12-14 核对 install/ 下为链接);改 `custom_link_parameters.yaml` /
-`relative_imm_ukf_params.yaml` 后不必重建,下次启动节点即生效。只有改了 C++/Python 源码才需要上面的 colcon build)
+`interceptor_params.yaml` 后不必重建,下次启动节点即生效。只有改了 C++/Python 源码才需要上面的 colcon build)
 
 ## 1. 环境(每个终端)
 
@@ -53,12 +53,12 @@ ros2 launch apm_bridge custom_link.launch.py \
 ## 3. 启动拦截器(终端 B,正常配置)
 
 ```bash
-ros2 launch drone_interceptor launch_relative_imm_ukf.py
+ros2 launch drone_interceptor launch_interceptor.py
 ```
 
-默认 `use_simulation:=False` + 打包的 `relative_imm_ukf_params.yaml`——2026-12-07 起是**真机剖面**:
-相机 1920×1200/71.51°(主点 960/600,fx≈1333),use_gimbal=true,后端 leso,`w_guess` 0.8(冻结),
-`v_des` 40,`imu_bias` 为标定值。地面发射 boost 只有一种(2026-12-04 起):**保持发射姿态**——助推期间姿态保持、推力恒为
+默认 `use_simulation:=False` + 打包的 `interceptor_params.yaml`(yaml 键 `interceptor_node:`)——2026-12-07 起是**真机剖面**:
+相机 1920×1200/71.51°(主点 960/600,fx≈1333),`use_gimbal=true`,`v_des` 30,`controller.axis_drag_coeff` 0.028,
+`imu_bias` 为标定值。节点只有 leso 这一个导引,没有后端选择;`w_guess`/`freeze_width` 等第二后端与旧滤波的参数已于 2026-12-28 删除。地面发射 boost 只有一种(2026-12-04 起):**保持发射姿态**——助推期间姿态保持、推力恒为
 `launch.thrust_g`(主 yaml 4.0 g)沿机体轴,直到加速度计显示载具已脱扣(轴向加速度超过
 `launch.release_accel` 并持续 `release_debounce`)。台架上载具不动,判据不会触发,所以助推持续到
 `max_duration`(2 s),随后节点报一次 `Launch boost timed out …`,附带锁住期间的轴向加速度范围
@@ -66,7 +66,7 @@ ros2 launch drone_interceptor launch_relative_imm_ukf.py
 台架默认不助推;要在台架上跑它用 `extra_params:="launch.enable=true"`(节点参数走 launch 文件的 `extra_params`;`launch.enable:=true` 不是 launch 参数,Jazzy 下会被静默忽略)。无保持的旧助推(2026-12-04 删除,
 `launch.attitude_hold` 参数随之取消)的 11-09/11-12 需求曲线(首指令 3.55 g、朝目标倾)不再能复现;
 `bench_rig_params.yaml` 仍保持三轴台架剖面(`a_z_limit: 12.0` → 2.22 g)。**注意**:`bench_rig_params.yaml`
-是 2026-12-07 之前的旧副本——`imu_bias` 全 0、相机段仍是仿真器的 1536×960/72°、没有 leso 段;在接着真机
+是 2026-12-07 之前的旧副本(2026-12-28 只删掉了已删除后端/旧滤波的键,值不变)——`imu_bias` 全 0、相机段仍是仿真器的 1536×960/72°、没有 leso 段;在接着真机
 相机与真机 IMU 的台架上用它之前,先把相机段和 `imu_bias` 对齐到主 yaml。
 
 ## 4. 启动假 bbox 发布器(终端 C)
@@ -76,8 +76,12 @@ python3 ~/workspace/fpv_ws/src/drone_interceptor/test/fake_bbox_publisher.py
 ```
 
 - 默认等 arm 边沿 ON 再发布;预检可加 `--always-on`
-- 假目标几何:bbox 80 px @ fx≈1333、w_guess 0.8(冻结) → r_est≈13.3 m,画面中心(=云台指向);
-  调 `--bbox-width`(px)改变估计距离
+- 假目标几何:bbox 80 px、画面中心(=云台指向)。框尺寸**不换算距离**:节点的距离是尺度无关距离 =
+  自机闭合速度 / 光学膨胀,框宽高只是膨胀估计器(`EtaSlopeEstimator`)的输入;距离只在自机闭合速度
+  ≥ 6 m/s(`LesoParams::vc_own_floor`)时形成,台架上机体平移锁死、闭合速度≈0,所以无桨 MISSION 测试里
+  距离永远不会形成(`range_valid=false`),导引按“手中无距离”的发射段律跑(距离键控的律不动作,
+  轴向限速用 `controller.quarantine_speed_ceiling`,20 m/s)。调 `--bbox-width`(px)只改给膨胀估计器的框尺寸,
+  不改估计距离(2026-12-28 之前的 `imm_ukf` 后端才按框宽单目测距,已随该后端删除)
 - 桥的 MISSION 云台环也从这个框的中心推视线,用的是**桥自己**的 camera 段
   (`custom_link_parameters.yaml`),2026-12-07 起与拦截器那份一致(1920×1200 @ 71.51°,主点 960/600):
   默认假目标 (960,600) 对两者都是画面中心。发布器的默认分辨率跟着拦截器 yaml
@@ -119,8 +123,9 @@ python3 ~/workspace/fpv_ws/src/drone_interceptor/test/raw_keepalive.py
 | 6 | 终端 D Ctrl-C | 打印发射画像报告,CSV 落盘 |
 
 静态台架特性(预期,非异常):
-- 无推进 → 估计器 a_own≈0 自洽,需求**保持饱和**(AirSim 中 5g→1g 的下降靠机体加速,
-  这里不会发生)——首指令≈持续值,直到 DISMISS
+- 无推进 → 本机加速度 `a_world≈0`、视线不动:观测器的已知输入≈0,导引没有可积的加速度;AirSim 中
+  助推后指令随推力回落靠机体加速实现,台架上不会发生。台架上也没有尺度无关距离(见 §4),轴向按
+  隔离封顶 20 m/s,助推超时后指令近似恒定,直到 DISMISS
 - 地面发射 boost 的 ON_GROUND 检测生效时(`launch.enable: true`):载具不动 → 加速度计看不到脱扣
   → 助推持续 `max_duration`,期间指令是恒定的 thrust_g(主 yaml 4.0 g)沿机体轴、姿态不动;之后节点
   告警 `Launch boost timed out`。台架 yaml 默认 `launch.enable: false`,不助推

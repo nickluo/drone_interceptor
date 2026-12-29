@@ -8,12 +8,10 @@
 //    sequences, frame for frame - on the tracker's filtered sizes with the filter undone (the
 //    defaults), on raw sizes with nothing to undo, and with the gate on a spiked sequence.
 // 2. Behaviour on synthetic approaches whose boxes are exact sizes (size_tau = 0, no gate):
-//    accuracy against the EtaFilter, outlier rejection, gaps, the closed-form carry, clamps,
+//    accuracy against the truth, outlier rejection, gaps, the closed-form carry, clamps,
 //    start-up, reset, the ring buffer.
 // 3. The gate on box-size steps and the limits of the undo.
 // 4. Through LesoStack: the scale-free range and b0 = 1 / R_sf, and the node's defaults on tracker-filtered sizes.
-// 5. The legacy configuration against values the committed stack (git HEAD of 2026-12-01)
-//    produced on test/leso_legacy_scenario.h: it must not have moved.
 #include "../src/leso_guidance.h"
 #include "leso_legacy_scenario.h"
 
@@ -388,41 +386,33 @@ namespace
     }
 
     // ---- 2. behaviour on synthetic approaches --------------------------------------------------
-    void testAccuracyAgainstTheKalmanFilter()
+    void testAccuracy()
     {
         // Constant closing at 20 m/s with 2% white noise on the width and the height, R from 60
         // to 5 m, frames at 30 Hz; the estimate is read 90 ms after each frame's stamp (the box
-        // latency), like the node reads it, and compared with the truth at that time. The
-        // EtaFilter runs with the acceptance profile's noise model (3 px, 15%, q 0.01) and is
-        // read where it stands, at the stamp of its last frame.
+        // latency), like the node reads it, and compared with the truth at that time.
         int seeds_ok = 0;
         for (int seed = 1; seed <= 5; ++seed) {
             unsigned state = 12345u * static_cast<unsigned>(seed);
             auto noise = [&state]() { state = state * 1664525u + 1013904223u; return state / 4294967296.0 - 0.5; };
             leso::EtaSlopeEstimator slope(unfiltered());
-            leso::EtaConfig kc;
-            kc.sigma_px = 3.0; kc.sigma_frac = 0.15; kc.q_eta = 0.01;
-            leso::EtaFilter kalman(kc);
-            std::vector<double> es, ek;
+            std::vector<double> es;
             for (int k = 0; k < 165; ++k) {
                 const double t = 30.0 + k * (1.0 / 30.0), R = 60.0 - 20.0 * (k / 30.0);
                 const double w = W * FX / R * (1.0 + 0.04 * noise()), h = 1.35 * W * FX / R * (1.0 + 0.04 * noise());
                 slope.update(w, h, t);
-                kalman.update(w, FX, t);
                 if (R < 40.0 && R > 8.0) {
                     es.push_back(slope.eta(t + 0.09) * (R - 1.8) / 20.0 - 1.0);   // truth 90 ms on
-                    ek.push_back(kalman.eta() * R / 20.0 - 1.0);
                 }
             }
             std::sort(es.begin(), es.end());
-            std::sort(ek.begin(), ek.end());
-            const double ms = es[es.size() / 2], mk = ek[ek.size() / 2];
+            const double ms = es[es.size() / 2];
             const double lo = es[es.size() / 20], hi = es[es.size() * 19 / 20];
             const bool ok = std::abs(ms) < 0.06 && lo > -0.15 && hi < 0.15;
             seeds_ok += ok;
             if (seed == 1)
-                std::printf("  [info] relative eta error from 40 to 8 m (5 seeds): slope median %+.1f%% (5-95%%: %+.1f..%+.1f%%), EtaFilter median %+.1f%%\n",
-                            100 * ms, 100 * lo, 100 * hi, 100 * mk);
+                std::printf("  [info] relative eta error from 40 to 8 m (5 seeds): slope median %+.1f%% (5-95%%: %+.1f..%+.1f%%)\n",
+                            100 * ms, 100 * lo, 100 * hi);
             check(std::abs(ms) < 0.10, "slope estimator: median error within 10%");
             check(lo > -0.22 && hi < 0.22, "slope estimator: 5-95% within +-22%");
         }
@@ -672,7 +662,7 @@ namespace
                 double w = W * fx / R, h = 1.35 * W * fx / R;
                 if (filtered)
                     filter.apply(w, h);
-                st.visionUpdate(0.2, 0.1, w, fx, t, t, h);
+                st.visionUpdate(0.2, 0.1, w, t, t, h);
                 const auto out = st.step(t + 0.09, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
                 if (out.valid && R < 15.0) {                        // first frame past 15 m: the truth is 90 ms on
                     *eta_ratio = out.eta / (20.0 / (R - 1.8));
@@ -707,7 +697,7 @@ namespace
             leso::LesoParams p;
             p.quarantine_s = 0.0;
             leso::LesoStack st(p);
-            st.visionUpdate(0.2, 0.1, W * fx / 60.0, fx, 100.0, 100.0);
+            st.visionUpdate(0.2, 0.1, W * fx / 60.0, 100.0, 100.0);
             const leso::LesoOutput out = st.step(100.0, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
             check(out.valid && !out.range_valid && !out.range_measured && out.range_sf == 0.0 &&
                   out.b0 == 0.0 && out.t_go == 0.0 && st.rangeSf() == 0.0 && !st.rangeValid(),
@@ -720,7 +710,7 @@ namespace
             p.quarantine_s = 0.0; p.eta_size_tau = 0.0; p.range_window_s = 0.0;    // the raw quotient: an exact dead-reckoning
             leso::LesoStack st(p);
             for (int k = 0; k < 60; ++k)
-                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 500.0 + k / 30.0, 500.0 + k / 30.0),
+                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), 500.0 + k / 30.0, 500.0 + k / 30.0),
                     st.step(500.0 + k / 30.0, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
             const leso::LesoOutput finite = st.step(501.99, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
             check(finite.valid && finite.range_valid && finite.range_measured && finite.range_sf > 5.0,
@@ -751,7 +741,7 @@ namespace
             p.quarantine_s = 0.0; p.eta_size_tau = 0.0;
             leso::LesoStack st(p);
             for (int k = 0; k < 60; ++k)
-                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 300.0 + k / 30.0, 300.0 + k / 30.0),
+                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), 300.0 + k / 30.0, 300.0 + k / 30.0),
                     st.step(300.0 + k / 30.0, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
             check(st.rangeValid(), "before the reset: a range");
             st.reset(400.0, false);
@@ -769,7 +759,7 @@ namespace
                 leso::LesoStack st(p);
                 for (int k = 0; k < 75; ++k) {
                     const double t = 600.0 + k / 30.0, R = 60.0 - 20.0 * k / 30.0;
-                    st.visionUpdate(0.2, 0.1, W * fx / R * (glitch && k == 70 ? 3.0 : 1.0), fx, t, t);
+                    st.visionUpdate(0.2, 0.1, W * fx / R * (glitch && k == 70 ? 3.0 : 1.0), t, t);
                     st.step(t, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
                 }
                 return st.step(602.5, 1.0 / 60.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
@@ -794,7 +784,7 @@ namespace
                 const double t = 100.0 + k / 30.0, tau = k / 30.0;
                 const double vc = std::min(20.0, 4.0 * tau);             // reaches the 6 m/s floor at 1.5 s
                 const double R = 70.0 - 2.0 * tau * tau;                 // the integral of the closing speed
-                st.visionUpdate(0.2, 0.1, W * fx / R, fx, t, t);
+                st.visionUpdate(0.2, 0.1, W * fx / R, t, t);
                 const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, vc);
                 if (tau < 2.5 - 1e-9) {
                     check(!out.valid && out.lam_az == 0.2 && out.lam_el == 0.1, "quarantine: the observer is held; the measured sight line is given out");
@@ -810,23 +800,6 @@ namespace
                   "quarantine: the first range is the closing speed over the expansion, at the true range");
             std::printf("  [info] launch quarantine (2.5 s): first measured range %.1f m at %.2f s (57.5 m true)\n", first_range, measured_at);
         }
-        // the legacy configuration (the size Kalman filter's expansion) forms the range too: b0 and
-        // eta are that filter's, never the width's
-        {
-            leso::LesoParams p;
-            p.quarantine_s = 0.0;
-            p.eta_size_tau = 0.0;
-            p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
-            leso::LesoStack st(p);
-            for (int k = 0; k < 60; ++k)
-                st.visionUpdate(0.2, 0.1, W * fx / (60.0 - 20.0 * k / 30.0), fx, 400.0 + k * (1.0 / 30.0), 400.0 + k * (1.0 / 30.0)),
-                    st.step(400.0 + k * (1.0 / 30.0), 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
-            const auto out = st.step(401.4, 0.01, Eigen::Vector3d::Zero(), 20.0, 20.0);
-            check(out.valid && out.eta == out.eta_legacy && out.range_valid && out.b0 > 0.0,
-                  "legacy settings: eta is the EtaFilter's, and the range is formed from it");
-            check(out.b0 >= 0.005 && out.b0 <= 2.0 && out.b0 == std::clamp(1.0 / std::max(out.range_sf, 1e-3), 0.005, 2.0),
-                  "legacy b0 is 1 / R_sf within the clamps");
-        }
         // a box that shrinks (the target is passed: the expansion turns negative) measures nothing:
         // no time-to-go, the range carried on at the ownship closing speed
         {
@@ -838,7 +811,7 @@ namespace
             for (int k = 0; k < 75; ++k) {
                 const double t = 800.0 + k / 30.0;
                 const double size = (k < 60) ? W * fx / (60.0 - 20.0 * k / 30.0) : top * (1.0 - 0.02 * (k - 59));
-                st.visionUpdate(0.2, 0.1, size, fx, t, t);
+                st.visionUpdate(0.2, 0.1, size, t, t);
                 out = st.step(t, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
             }
             check(out.range_valid && !out.range_measured && out.eta <= 0.0 && out.t_go == 0.0 &&
@@ -853,7 +826,7 @@ namespace
             leso::LesoOutput out;
             for (int k = 0; k < 90; ++k) {
                 const double t = 900.0 + k / 30.0;
-                st.visionUpdate(0.2, 0.1, 100.0 * std::pow(1.002, k), fx, t, t);     // 0.06 /s
+                st.visionUpdate(0.2, 0.1, 100.0 * std::pow(1.002, k), t, t);     // 0.06 /s
                 out = st.step(t, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, 20.0);
             }
             check(out.range_valid && out.range_measured && out.range_sf > 200.0 && out.b0 == 0.005,
@@ -870,8 +843,8 @@ namespace
             for (int k = 0; k < 120; ++k) {
                 const double t = 700.0 + k / 30.0, R = 60.0 - 15.0 * k / 30.0;
                 const double az = 0.3 + 0.1 * std::sin(0.5 * k / 30.0), el = 0.2 + 0.05 * std::cos(0.3 * k / 30.0);
-                narrow.visionUpdate(az, el, 100.0 * 60.0 / R, fx, t, t, 110.0 * 60.0 / R);
-                wide.visionUpdate(az, el, 300.0 * 60.0 / R, fx, t, t, 330.0 * 60.0 / R);
+                narrow.visionUpdate(az, el, 100.0 * 60.0 / R, t, t, 110.0 * 60.0 / R);
+                wide.visionUpdate(az, el, 300.0 * 60.0 / R, t, t, 330.0 * 60.0 / R);
                 const Eigen::Vector3d a_world(3.0 * std::sin(0.2 * k), -2.0 * std::cos(0.1 * k), 1.0);
                 const auto a = narrow.step(t + 0.002, 1.0 / 30.0, a_world, 20.0, 15.0);
                 const auto b = wide.step(t + 0.002, 1.0 / 30.0, a_world, 20.0, 15.0);
@@ -894,13 +867,13 @@ namespace
                 p.att_eta_on = 0.1; p.att_eta_tau = 0.1; p.x2_ctrl_tau = 0.02; p.x2_deadband = 0.004;
                 p.az_zenith_cos2 = false;
                 leso::LesoStack st(p);
-                const double t0 = 1000.0, el = el_deg * std::acos(-1.0) / 180.0, fx = 1057.0, W = 1.3;
+                const double t0 = 1000.0, el = el_deg * std::acos(-1.0) / 180.0;
                 st.reset(t0, ground_launch);
                 leso::LesoOutput out;
                 for (int k = 0; k < 400; ++k) {                       // 4 s at 100 Hz, a frame every third tick
                     const double t = t0 + k * 0.01, tau = k * 0.01;
                     if (k % 3 == 1)
-                        st.visionUpdate(sweep * tau, el, 100.0 * std::exp(eta * tau), fx, t, t);
+                        st.visionUpdate(sweep * tau, el, 100.0 * std::exp(eta * tau), t, t);
                     out = st.step(t + 0.002, 0.01, Eigen::Vector3d::Zero(), 20.0, 15.0);
                 }
                 return out;
@@ -941,56 +914,19 @@ namespace
         }
     }
 
-    // ---- 5. the legacy configuration, pinned ------------------------------------------------------
-    // The stack in its legacy configuration (the size Kalman filter's expansion), on the
-    // engagement of leso_legacy_scenario.h. Re-pinned on 2026-12-21, when the width prior left
-    // the stack: b0 is 1 / the scale-free range, formed from that filter's expansion, where it
-    // was the median-of-5 box width over estimation.w_guess; the fields that move with b0
-    // (Tick 702 field 0 was re-pinned the same afternoon, for the azimuth clamp's order: the
-    // kinematic factor now sits inside the clamp, 8.1213 where the clamp-then-factor gave 7.9788.)
-    // through the observer (x3, the rates, the commands, the innovations) moved with it, the
-    // rest (the fed measurements, eta, its EMA, the authorities) are as before. A generator for
-    // the table: leso_test::runEngagement on acceptanceParams with EtaEstimator::Kalman, the
-    // ticks below, leso_test::legacyFields, %.17g, NAN for NaN. Any later edit that moves one of
-    // them is a change of that configuration.
-    struct LegacyPinned { int k; double v[leso_test::kLegacyFields]; };
-    // Output of the committed stack: tick, then the fields in the order of leso_test::legacyFields
-    // (a_az a_el yaw_rate_ff lam_az lam_el lam_az_dot lam_el_dot d_az d_el b0 eta att sft_active
-    //  a_R_tau el_term_full vc_own x2_az_f x2_el_f eta_ema innov_az innov_el gs_az gs_el fed_az
-    //  fed_el fed_t fed_ok a_pn_az a_bias_az); NAN where the stack produced NaN.
-    const LegacyPinned LEGACY_PINNED[] = {
-        {299, {-1.866973535520736, 1.0278074060649545, -0.069930207016659696, 0.57358156925191406, 0.19259254027709027, -0.069930207016659696, 0.013181232485567696, -0.12774821614412751, 0.019915826691666402, 0.046762962925877546,
-                1.9961789284916172, 0.50191053575419142, 0, 0, 0, 14.987468671679197, -0.05992871049633644, 0.017867177378960042, 0.63432981903992502, 2.2658557090826648e-05, -0.00086045872881421182, 1, 1, 0.57428303907448308, 0.19203941656405227, 102.98000000000152, 1, -4.4908983554898736, 1.0465195878197431}},
-        {330, {-2.4807226710948709, -0.17913137520648989, -0.095678111280297837, 0.54807572484040801, 0.19345330502658073, -0.095678111280297837, -0.01819118677688903, -0.12774821614412751, 0.019915826691666402, 0.18542390111237753,
-                1.9961789284916172, 0.50191053575419142, 0, 0, 0, 15.348837209302323, -0.08943794388208566, -0.0076727448233104923, 1.2681689406121992, 2.2658557090826648e-05, -0.00086045872881421182, 1, 1, 0.57428303907448308, 0.19203941656405227, 102.98000000000152, 1, -6.8638422049042473, 2.2040836667715586}},
-        {450, {-8.8318508741775243, 3.7271635152000329, -0.14291760546018881, 0.3979775622405996, 0.19784878171254569, -0.14291760546018881, 0.0020953747235504085, 0.01435919181050801, 0.071761268213099944, 0.016713549202966384,
-                0.25, 1, 0, 0, 0, 16.363636363636363, -0.14287796709913292, 0.0079267633149886999, 0.60426528022320269, -0.00035255707666836944, -0.00092851634088036983, 1, 1, 0.4006582153886315, 0.19736758883585384, 104.48000000000229, 1, -11.690015489929056, 3}},
-        {504, {-8.9998707338436272, -1.2571192220444536, -0.13937703504198587, 0.32383860192575409, 0.18996905348366433, -0.13937703504198587, -0.01692298435364803, 0.033227806584512153, 0.019828190147232312, 0.016346419319988644,
-                0.25, 0.77729521027919068, 0, 0, 0, 16.688741721854303, -0.13795321891206935, -0.01737919024516741, 0.36899718251717101, -0.00050334689564102142, 0.00075163533117961201, 1, 1, 0.32637892743040475, 0.19066999935418247, 105.02000000000257, 1, -11.511328200609759, 0}},
-        {645, {-1.1168430000372191, -0.93612094890523156, -0.005843918633761395, 0.2047262039389085, 0.15416871183936157, -0.005843918633761395, -0.011088884812491715, -0.0091636218461479367, -0.023684221559975831, 0.015692057476751502,
-                0.25, 0.58671823687794755, 0, 0, 0, 17.315436241610737, -0.020294998643380722, -0.016580962125665597, 0.25689308051643978, -0.00084897819488874426, -0.0021942620510672639, 1, 1, 0.20441657339731928, 0.1533081090622036, 106.43000000000329, 1, -1.7570837751651764, 0}},
-        {702, {8.1213382539661545, 8.1213382539661545, 0.025078291625319622, 0.2041193409327931, 0.13245147988601047, 0.025078291625319622, -0.041245783665578774, 0.098785921919181091, -0.0048684032173966132, 0.015447149671086525,
-                0.25, 0.58009558956901097, 0, 0, 0, NAN, 0.014170722191222283, -0.043089169263638996, 0.25299740562883, 0.0011708217308653845, 0.00037589048402286718, 1, 1, 0.20420892355212639, 0.13345225756678608, 107.00000000000358, 1, NAN, 0}},
-        {880, {7.6909752561112228, -2.3266928131786155, 0.14326144869144031, 0.37556301612841775, 0.062997115070136625, 0.14326144869144031, -0.037071042761496885, 0.036538394009489633, 0.015781974163610893, 0.015084241898156252,
-                0.25, 0.57822123969494643, 0, 0, 0, 17.959183673469386, 0.14319017822460586, -0.041049480612105775, 0.2518948468793803, -0.00023126864978584294, 0.0016844300985471641, 1, 1, 0.37545044559140245, 0.06381701522061084, 108.8000000000045, 1, 12.857893554862565, 0}},
-    };
-
     // The tracker's mark through the stack (LesoStack::visionUpdate's last argument): it reaches the
     // expansion estimator with the first frame fed to it (the first frame the channels accept in
-    // this test, which runs without a quarantine), skips the settling time far out,
-    // and the legacy configuration never sees it. A target closing head-on from 60 m at 10 m/s, 30 Hz,
-    // exact sizes, whose tracker re-initialises its box +7 % on frame 45 (R 45 m, eta 0.22; the gate's
-    // threshold at 30 px is 10 %, so the gate alone does not catch the step).
+    // this test, which runs without a quarantine), skips the settling time far out. A target closing
+    // head-on from 60 m at 10 m/s, 30 Hz, exact sizes, whose tracker re-initialises its box +7 % on
+    // frame 45 (R 45 m, eta 0.22; the gate's threshold at 30 px is 10 %, so the gate alone does not
+    // catch the step).
     void testStackMark()
     {
         const double fx = 1057.0613149, W = 1.3, v = 10.0, R0 = 60.0;
         struct Result { int reinits = 0, reanchors = 0; double worst = 0.0, worstLater = 0.0; std::vector<double> eta, b0; bool refused = false; };
-        auto run = [&](bool mark, bool legacy, bool stampLikeTheOneBefore) {
+        auto run = [&](bool mark, bool stampLikeTheOneBefore) {
             auto p = leso_test::acceptanceParams<leso::LesoParams>();
             p.quarantine_s = 0.0;
-            if (legacy) {
-                p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
-            }
             leso::LesoStack st(p);
             st.reset(100.0);
             Result r;
@@ -999,7 +935,7 @@ namespace
                 const double size = W * fx / R * (k >= 45 ? 1.07 : 1.0);
                 // the marked frame stamped like the one before it (a frame replayed): the channels refuse it
                 const double tCam = (stampLikeTheOneBefore && k == 45) ? t - 1.0 / 30.0 : t;
-                const bool ok = st.visionUpdate(0.3, 0.1, size, fx, tCam, t, size, mark && k == 45);
+                const bool ok = st.visionUpdate(0.3, 0.1, size, tCam, t, size, mark && k == 45);
                 if (k == 45 && stampLikeTheOneBefore)
                     r.refused = !ok;
                 const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, v);
@@ -1016,7 +952,7 @@ namespace
             }
             return r;
         };
-        const Result marked = run(true, false, false), refused = run(true, false, true), unmarked = run(false, false, false);
+        const Result marked = run(true, false), refused = run(true, true), unmarked = run(false, false);
         char msg[260];
         std::snprintf(msg, sizeof msg, "the stack carries the tracker's mark to the expansion estimator: one marked box skipped (%d), no level step for the gate (%d), the expansion within 3 %% of the truth over the settling time (%.1f %%) and within 10 %% from the restart's fifth fit on (%.1f %%)",
                       marked.reinits, marked.reanchors, 100 * marked.worst, 100 * marked.worstLater);
@@ -1027,13 +963,6 @@ namespace
         std::snprintf(msg, sizeof msg, "without the mark the 7 %% step passes the gate and is fitted: nothing skipped (%d), the expansion off by %.0f %% against %.1f %% with it",
                       unmarked.reinits, 100 * unmarked.worst, 100 * marked.worst);
         check(unmarked.reinits == 0 && unmarked.worst > marked.worst + 0.2, msg);
-        const Result legacy = run(true, true, false), legacyPlain = run(false, true, false);
-        // (the slope estimator keeps running in the legacy configuration, for its diagnostics only: its
-        // counter says one; the expansion and b0 the stack outputs do not move)
-        bool same = legacy.eta.size() == legacyPlain.eta.size() && legacy.reinits == 1;
-        for (size_t i = 0; same && i < legacy.eta.size(); ++i)
-            same = legacy.eta[i] == legacyPlain.eta[i] && legacy.b0[i] == legacyPlain.b0[i];
-        check(same, "the legacy configuration does not see the mark: expansion and b0 bit-identical with and without it");
         std::printf("  [info] the tracker's mark through the stack: worst error over the settling time %.1f %% with the mark, %.0f %% without; from the restart's fifth fit on %.1f %% / %.0f %%\n",
                     100 * marked.worst, 100 * unmarked.worst, 100 * marked.worstLater, 100 * unmarked.worstLater);
         // A marked frame refused by the channels followed by an unmarked frame ALSO refused must
@@ -1063,7 +992,7 @@ namespace
                     }
                     if (k == 46 && mode == DropMode::TwoChannelRefused)
                         tCam = t - 2.0 / 30.0;
-                    st.visionUpdate(0.3, 0.1, size, fx, tCam, t, size, k == 45);
+                    st.visionUpdate(0.3, 0.1, size, tCam, t, size, k == 45);
                     const leso::LesoOutput out = st.step(t + 0.002, 1.0 / 30.0, Eigen::Vector3d::Zero(), 20.0, v);
                     reinits = out.eta_tracker_reinits;
                     if (k >= 46 && k <= 61)
@@ -1192,34 +1121,6 @@ namespace
             near(pos.measured(), neg.measured(), 1e-12, "mark edge: negative timestamps match measured eta");
         }
     }
-
-    void testLegacyPinned()
-    {
-        auto p = leso_test::acceptanceParams<leso::LesoParams>();
-        p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
-        leso::LesoStack st(p);
-        size_t row = 0;
-        leso_test::runEngagement(st, [&](int k, const leso::LesoOutput& o) {
-            if (row >= std::size(LEGACY_PINNED) || LEGACY_PINNED[row].k != k)
-                return;
-            double v[leso_test::kLegacyFields];
-            leso_test::legacyFields(o, v);
-            for (int j = 0; j < leso_test::kLegacyFields; ++j) {
-                char message[160];
-                const double want = LEGACY_PINNED[row].v[j];
-                if (std::isnan(want)) {
-                    std::snprintf(message, sizeof message, "legacy tick %d field %d: NaN as pinned", k, j);
-                    check(std::isnan(v[j]), message);
-                } else {
-                    std::snprintf(message, sizeof message, "legacy tick %d field %d: as pinned", k, j);
-                    near(v[j], want, 1e-10, message);
-                }
-            }
-            ++row;
-        });
-        check(row == std::size(LEGACY_PINNED), "legacy: every pinned tick was reached");
-        std::printf("  [info] legacy configuration: %zu ticks x %d fields against the pinned values\n", row, leso_test::kLegacyFields);
-    }
 }
 
 int main()
@@ -1229,7 +1130,7 @@ int main()
         testGoldenSizeFilter();
         testGoldenGate();
         testGoldenMark();
-        testAccuracyAgainstTheKalmanFilter();
+        testAccuracy();
         testNoiseFreeClosing();
         testOutlierRejection();
         testGapAndCarry();
@@ -1239,7 +1140,6 @@ int main()
         testStackSources();
         testStackMark();
         testMarkEdgeCases();
-        testLegacyPinned();
     }
     catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());

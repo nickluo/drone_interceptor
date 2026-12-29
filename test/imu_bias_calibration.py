@@ -4,7 +4,7 @@
 原理:机体静止时比力真值 f_true = R_b2n^T · [0,0,g] (重力在体坐标的投影;
 R 来自同一条消息的 FC 姿态四元数, FLU->ENU)。逐样本
     bias_i = f_meas_i − R_i^T · [0,0,g]
-均值即体坐标系偏置 (m/s^2), 直接写入 relative_imm_ukf_params.yaml 的 imu_bias
+均值即体坐标系偏置 (m/s^2), 直接写入 interceptor_params.yaml 的 imu_bias
 (节点语义: dv_own = ∫(R·(f_imu − bias) − g)dt, 见 imu_callback)。
 
 自验证:同窗口分别对"未扣/已扣偏置"的 a_world 积分, 报告漂移 (m/s 与 m/s/min)。
@@ -119,7 +119,7 @@ class ImuBiasCalibration(Node):
         span = self.last_t - self.t0
         print("窗口漂移验证 (%.1fs): 未扣偏置 %.3f m/s -> 扣偏置后 ~0 (残差均值内消)"
               % (span, math.sqrt(sum(v * v for v in b_mean)) * span))
-        print("\n写入 relative_imm_ukf_params.yaml:")
+        print("\n写入 interceptor_params.yaml:")
         print("    imu_bias: [%.4f, %.4f, %.4f]" % tuple(b_mean))
         print("=" * 66)
         return b_mean

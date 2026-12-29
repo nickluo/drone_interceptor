@@ -14,9 +14,7 @@
 //      -> x2 tracks lambda_dot, d-hat converges.
 //   5. Observer noise boundedness: 30 Hz static-target measurements with 1.5 px
 //      noise -> |x2| stays well under 0.05 rad/s (the phase-1 criterion of the 2026-11 proposal, leso.md appendix A.1).
-//   6. Eta filter: constant-V closing -> eta -> Vc/R; eta^2 predict keeps the
-//      mid-course error small vs a CV predict.
-//   7. Dropout: 0.5 s gap resets (no wild x2 kick); adaptive innovation gate
+//   6. Dropout: 0.5 s gap resets (no wild x2 kick); adaptive innovation gate
 //      rejects a glitched frame.
 
 #include <Eigen/Dense>
@@ -122,7 +120,7 @@ static void test_observer_tracking() {
     std::mt19937 rng(11);
     std::normal_distribution<double> noise(0.0, 0.00142);
     MultiRateLESO3 ch;
-    const double b0 = 0.1, dt = 0.01, w = 0.3, d_amp = 0.6;
+    const double b0 = 0.1, dt = 0.01, w = 0.3;
     double lam = 0.0;
     ch.reset(lam, 1.0);
     double t = 1.0;
@@ -225,29 +223,6 @@ static void test_delayed_measurement() {
     }
 }
 
-static void test_eta_filter() {
-    // Constant-V closing: R = 60 - 8 t down to 10 m, W = 1.5, fx = 1057.
-    // The eta^2 predict keeps the mid-course lag small; check the error at
-    // the R=20 and R=12 waypoints (after transients) and the clamp bounds.
-    leso::EtaFilter f;
-    const double fx = 1057.0, W = 1.5, Vc = 8.0;
-    double t = 1.0;
-    double err_at_20 = -1.0, err_at_12 = -1.0;
-    for (int k = 0; k < 1000; ++k) {          // ~33 s at 30 Hz
-        const double R = std::max(60.0 - Vc * (t - 1.0), 10.0);
-        if (std::abs(R - 20.0) < 0.15) err_at_20 = std::abs(f.etaRaw() - Vc / 20.0) / (Vc / 20.0);
-        if (std::abs(R - 12.0) < 0.15) err_at_12 = std::abs(f.etaRaw() - Vc / 12.0) / (Vc / 12.0);
-        const double size_px = fx * W / R;
-        t += 1.0 / 30.0;
-        f.update(size_px, fx, t);
-    }
-    CHECK(err_at_20 >= 0.0 && err_at_20 < 0.40, "eta within 40% at R=20");
-    CHECK(err_at_12 >= 0.0 && err_at_12 < 0.25, "eta within 25% at R=12");
-    CHECK(f.eta() >= 0.25 && f.eta() <= 10.0, "eta clamped to physical bounds");
-    std::printf("  [info] eta: rel err @R20=%.1f%% @R12=%.1f%%\n",
-                100.0 * err_at_20, 100.0 * err_at_12);
-}
-
 static void test_dropout_and_gate() {
     // 0.6 s dropout -> next accepted frame RESETS (x2 stays bounded); a
     // glitched frame (0.5 rad off) is rejected by the adaptive gate.
@@ -280,12 +255,12 @@ static void test_stack_end_to_end() {
     LesoParams p;                              // defaults (wo=15, N sched)
     LesoStack st(p);
     const double fx = 1057.0, W = 1.5;
-    const double R0 = 40.0, Vt = 5.0;
+    const double R0 = 40.0;
     double t = 1.0, R = R0;
     // crude closing geometry: ownship approaches along +x at 15 m/s
     for (int k = 0; k < 4000 && R > 2.0; ++k) {
         const double tgt_az = 0.15 * std::sin(0.6 * (t - 1.0));   // ~5 m/s lateral at 40 m
-        st.visionUpdate(tgt_az, 0.0, fx * W / R, fx, t, t);
+        st.visionUpdate(tgt_az, 0.0, fx * W / R, t, t);
         const leso::LesoOutput out = st.step(t, 0.01, Eigen::Vector3d::Zero(), 20.0, 15.0 * (R0 - R) / std::max(R0 - R, 1.0) + 15.0);
         if (k > 300 && out.valid) {
             // PN polarity: a_az opposes the CURRENT lam_dot sign (lead to null it)
@@ -316,8 +291,8 @@ static void test_zenith_guard_factor() {
             const double tgt_az = 0.15 * std::sin(0.6 * (t - 1.0));
             const double size = fx * W / R;
             const double vc = 10.0;
-            square.visionUpdate(tgt_az, el, size, fx, t, t);
-            single.visionUpdate(tgt_az, el, size, fx, t, t);
+            square.visionUpdate(tgt_az, el, size, t, t);
+            single.visionUpdate(tgt_az, el, size, t, t);
             const leso::LesoOutput a = square.step(t, 0.01, Eigen::Vector3d::Zero(), 20.0, vc);
             const leso::LesoOutput b = single.step(t, 0.01, Eigen::Vector3d::Zero(), 20.0, vc);
             if (k > 150 && a.valid && b.valid && std::abs(a.a_az) > 0.05) {
@@ -340,7 +315,6 @@ int main() {
     test_ownship_accel_sign();
     test_observer_tracking();
     test_observer_noise_bounded();
-    test_eta_filter();
     test_delayed_measurement();
     test_dropout_and_gate();
     test_stack_end_to_end();

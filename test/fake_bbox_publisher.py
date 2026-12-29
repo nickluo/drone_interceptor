@@ -11,14 +11,20 @@
   (订阅) /fpv/tracker_trigger std_msgs/Header  ON 启动 / OFF 停止 / DISMISS 忽略
                                                (与真 tracker 的起桨边沿语义一致)
 
-关键约定 (见 interceptor_node_relative_imm_ukf.cpp bbox_callback /
+关键约定 (见 interceptor_node.cpp bbox_callback /
 camera_pose_history.h at()):
   * bbox.header.stamp 必须与 /fpv/gimbal 的某帧 stamp 一致 —— 这里逐字复制驱动帧的
-    stamp, 保证估计器 gimbal_history_ 精确匹配 (或落入 <=50 ms 的零阶保持窗)。
-  * bbox 中心是绝对像素坐标 (估计器自己减主点); 尺寸取 width (size_x) 供单目测距
-    r = focal * w_guess / size_x, 默认 80 px @ 真机相机 fx≈1333 (1920x1200 @ 71.51°),
-    w_guess 0.8 (冻结) -> r≈13.3 m。
-  * 两个消费者各按自己的 camera 段减主点: drone_interceptor (relative_imm_ukf_params.yaml,
+    stamp, 保证节点的 gimbal_history_ 精确匹配 (或落入 <=50 ms 的零阶保持窗)。
+  * bbox 中心是绝对像素坐标: 拦截器节点自己减主点 (它所跑 profile 的 camera 段,
+    config/interceptor_params.yaml), 再用匹配的相机位姿把像素反投影成视线
+    (guidance_limits.h pixelToLosNav)。
+  * 尺寸 (size_x/size_y) 不换算距离: 节点的距离是尺度无关距离 = 自机闭合速度 / 光学膨胀,
+    框尺寸只是膨胀估计器 (leso_guidance.h EtaSlopeEstimator) 的输入。距离只在自机闭合速度
+    >= 6 m/s (LesoParams::vc_own_floor) 时形成; 台架上机体平移锁死、闭合速度≈0, 所以无桨
+    MISSION 测试里距离永远不会形成 (range_valid=false), 导引按"手中无距离"的发射段律跑
+    (距离键控的律不动作, 限速用 controller.quarantine_speed_ceiling)。2026-12-28 前的
+    imm_ukf 后端才按框宽单目测距 (r = focal * w_guess / size_x), 已随之删除。
+  * 两个消费者各按自己的 camera 段减主点: drone_interceptor (interceptor_params.yaml,
     2026-12-07 起是真机相机 1920x1200 @ 71.51°, 主点 960/600) 和, 自 2026-11-30, 桥的
     MISSION 云台环 (apm_bridge README "Target box and line of sight";
     custom_link_parameters.yaml 的 camera 段, 2026-12-07 起同为 1920x1200)。
@@ -74,7 +80,8 @@ class FakeBboxPublisher(Node):
         self.cy = args.image_height / 2.0 + args.offset_y
         self.get_logger().info(
             "fake_bbox_publisher ready: center=(%.1f,%.1f) px size=%.0fx%.0f px "
-            "rate=%.0f Hz lock_delay=%.1f s always_on=%d (r_est ~= focal*w_guess/size)"
+            "rate=%.0f Hz lock_delay=%.1f s always_on=%d (box centre only: the node's range "
+            "is its own scale-free one, never formed on a locked bench)"
             % (self.cx, self.cy, args.bbox_width, args.bbox_height, args.rate,
                args.lock_delay, self.active))
         if not self.active:
@@ -160,7 +167,7 @@ def main():
     parser.add_argument("--rate", type=float, default=30.0,
                         help="detection publish rate (Hz, 挂靠 gimbal 帧)")
     parser.add_argument("--bbox-width", type=float, default=80.0,
-                        help="bbox 宽 (px, 单目测距用; 80px@fx1333,w0.8 -> ~13.3m)")
+                        help="bbox 宽 (px; 只是节点光学膨胀估计器的尺寸输入, 不换算距离)")
     parser.add_argument("--bbox-height", type=float, default=80.0, help="bbox 高 (px)")
     parser.add_argument("--offset-x", type=float, default=0.0,
                         help="目标相对图像中心的水平偏移 (px, +右)")

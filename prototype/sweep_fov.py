@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Sweep: each of the 6 ros2_sim scenarios x 10 initial FOV positions (topleft, top, topright,
+"""Sweep: each of the 5 vision ros2_sim scenarios x 10 initial FOV positions (topleft, top, topright,
 left, midleft, midright, right, bottomleft, bottom, bottomright). Launches a FRESH
-interceptor_node_relative_imm_ukf per run (the node does not re-arm after stop), runs the sim
+interceptor_node per run (the node does not re-arm after stop), runs the sim
 with --fov_pos --sim_time, parses the summary, and writes a results table.
 
 Usage: python3 prototype/sweep_fov.py
@@ -9,8 +9,8 @@ Usage: python3 prototype/sweep_fov.py
 import os, re, signal, subprocess, sys, time
 
 PKG = "/media/nick/data/workspace/fpv_ws/src/drone_interceptor"
-EXE = "/media/nick/data/workspace/fpv_ws/install/drone_interceptor/lib/drone_interceptor/interceptor_node_relative_imm_ukf"
-# The harness profile (a frozen copy of what relative_imm_ukf_params.yaml held before it became
+EXE = "/media/nick/data/workspace/fpv_ws/install/drone_interceptor/lib/drone_interceptor/interceptor_node"
+# The harness profile (a frozen copy of what interceptor_params.yaml held before it became
 # the real machine's profile): the scenarios were tuned on it, and the simulator's image model
 # reads the same file by default.
 PARAMS = f"{PKG}/config/harness_params.yaml"
@@ -18,7 +18,7 @@ SETUP = ("export ROS_DOMAIN_ID=1 && source /opt/ros/jazzy/setup.bash && "
          "source /media/nick/data/workspace/fpv_ws/install/setup.bash")  # isolate from AirSim (domain 0)
 SIM_TIME = "12"
 
-SCENARIOS = ["nominal", "crossing", "maneuvering", "dropout", "noise", "wrong_w"]
+SCENARIOS = ["nominal", "crossing", "maneuvering", "dropout", "noise"]
 FOV = ["topleft", "top", "topright", "left", "midleft", "midright",
        "right", "bottomleft", "bottom", "bottomright"]
 

@@ -1,4 +1,4 @@
-interceptor_node_relative_imm_ukf:
+interceptor_node:
   ros__parameters:
     # true in the ROS2 simulation harness: no gyro collision detection, no body-rate attenuation
     use_simulation: false
@@ -6,16 +6,12 @@ interceptor_node_relative_imm_ukf:
     collision_detection_enable: false
     # the check needs a bbox of at least this fraction of the mean image dimension; 0 = no bbox needed
     collision_min_ratio: 0.2
-    # Guidance backend: "imm_ukf" = PN/APN over the relative IMM-UKF; "leso" = gyro-decoupled LOS filter +
-    # per-channel LESO (leso_guidance.h). The leso.* block and the keys marked [LESO profile] are the control
-    # tuning the real machine and the AirSim simulator share: the mission script flies this file as it is and
-    # writes only the simulator's own values (camera.*, imu_bias, controller.v_des, leso.aim_drop_m,
-    # leso.debug_topic, controller.standing_start for a scripted hover handover; estimation.w_guess and
-    # freeze_width for the imm_ukf backend alone).
+
+    # The observer stack (leso_guidance.h) and its tuning: the control parameters the real machine
+    # and the AirSim simulator share. The mission script flies this file as it is and writes only the
+    # simulator's own values (camera.*, imu_bias, controller.v_des, controller.axis_drag_coeff,
+    # leso.aim_drop_m, leso.debug_topic, controller.standing_start for a scripted hover handover).
     # The ROS harness runs on the frozen copy config/harness_params.yaml.
-    guidance:
-      backend: "leso"
-    # LESO backend tuning.
     leso:
       wo: 8.0  # 1/s observer bandwidth; keep wo x measurement delay below about 0.7-1
       N: 5.0  # PN navigation constant on the ownship closing speed: a = N*Vc_own*lamdot
@@ -32,10 +28,6 @@ interceptor_node_relative_imm_ukf:
       az_zenith_cos2: false
       # true: the elevation command also carries an along-LOS part, -a_el*sin(el), bounded by a_lat_max
       el_along_los: true
-      eta_q: 0.01  # (1/s)^2/s eta process noise (legacy size-Kalman eta filter only)
-      eta_sigma_frac: 0.15  # multiplicative bbox-size noise (legacy filter only)
-      eta_r_floor: 0.01  # floor of the eta measurement variance (legacy filter only)
-      eta_gain_cap: 2.5  # unused: loaded, never read by leso_guidance.h
       atten_floor: 0.4  # floor of the eta-keyed close-range attenuation of the channel authority (0..1)
       d_ff_gain: 0.0  # scale of the observer's disturbance-estimate feedforward; 0 = off
       att_eta_on: 0.5  # 1/s, optical expansion rate at which the channel authority reaches its full value
@@ -60,7 +52,7 @@ interceptor_node_relative_imm_ukf:
 
     # Accelerometer bias in the body frame (m/s^2), subtracted before the strapdown preintegration. This is the
     # real machine's calibration (imu_bias_calibration.py, motors still; recalibrate after large temperature
-    # changes). The simulator's IMU is bias-free: the AirSim mission writes zeros here, launch_relative_imm_ukf.py
+    # changes). The simulator's IMU is bias-free: the AirSim mission writes zeros here, launch_interceptor.py
     # does so for use_simulation:=true.
     imu_bias: [0.0026, -0.0014, 0.0675]
 
@@ -117,7 +109,6 @@ interceptor_node_relative_imm_ukf:
     # Physics & airframe limits.
     physics:
       g: 9.80665  # m/s^2
-      drag_coeff: 0.1125  # read only by the ROS2 simulation harness (a_world -= k*v); the C++ node has no drag term
       # Airframe limits (calibrate to the real platform / simulator)
       max_tilt_deg: 65.0  # deg, mid-course tilt limit
       max_tilt_terminal_deg: 68.0  # deg, terminal roll limit and the tilt of the turn-radius speed cap
@@ -125,12 +116,6 @@ interceptor_node_relative_imm_ukf:
       a_z_limit: 25.0  # m/s^2, vertical accel clamp (thrust limit)
       v_climb: 20.0  # m/s, max commanded climb rate
       v_descent: 20.0  # m/s, max commanded sink rate
-
-    # Retained entries: bbox_size_std_dev is read only as the additive size noise of the legacy size-Kalman eta
-    # filter; bbox_pos_std_dev is not read by the node.
-    perception:
-      bbox_pos_std_dev: 12.0
-      bbox_size_std_dev: 3.0
 
     # Control loop and body-rate response model.
     control:
@@ -153,7 +138,6 @@ interceptor_node_relative_imm_ukf:
 
     # Controller.
     controller:
-      N: 3.5  # PN navigation constant of the legacy law
       K_att: 5.0  # attitude P-gain
       K_yaw: 5.0  # heading P-gain on the boresight-relative bearing error
       # Cascaded altitude track (inactive while leso.vertical_pn is true):
@@ -163,10 +147,10 @@ interceptor_node_relative_imm_ukf:
       # m/s, cruise closing-speed ceiling and bound of the terminal speed floor (in the simulator a per-run value,
       # --guidance-speed)
       v_des: 30.0
-      use_imu_axial_speed: true  # true: short-horizon IMU speed aiding of the axial law (no odometry)
+      use_imu_axial_speed: true  # true: the axial law's speed is the IMU own speed along the boresight azimuth (no odometry); false: the observer's ownship closing speed
       # from rest only (a ground launch, or a standing start): while the observer is in its launch quarantine the
-      # legacy lateral law uses the observer's navigation constant and the craft's own closing speed, floored at
-      # v_pn_ref; false = the former law
+      # bearing-rate law uses the observer's navigation constant and the craft's own closing speed, floored at
+      # v_pn_ref; false = the airborne law
       ground_launch_pn: true
       # true: the mission starts in the air from rest (RC takeoff, hover handover) and gets the from-rest laws
       # without the boost. Leave false wherever missions start in the air moving; a real hover handover must be
@@ -176,12 +160,11 @@ interceptor_node_relative_imm_ukf:
       # collision course's climb rate (as launch.climb_margin), instead of physics.v_climb from the first tick; 0 =
       # off. Simulator-validated only
       standing_start_climb_margin: 2.5
-      # m/s, optional target-speed compensation of the axial law (imm_ukf backend); estimates outside +-limit are
-      # rejected instead of clipped; 0 = off
-      target_axial_feedforward_limit: 3.0
-      # Legacy PN law only (on the leso backend: the observer's launch quarantine alone)
+      # The bearing-rate law (while the observer has no output: the launch quarantine): proportional navigation
+      # at the navigation constant 2 on v_pn_ref, or at leso.N on the craft's own closing speed for a mission that
+      # began from rest (controller.ground_launch_pn), with an optional target-acceleration lead:
       K_apn: 0.6  # augmented-PN target-acceleration feedforward gain
-      K_apn_max_range: 40.0  # m, APN acts only inside this range (its term grows with the range); 0 = no gate
+      K_apn_max_range: 40.0  # m, APN acts only inside this range; 0 = no gate. The law runs only while no scale-free range is in hand, so it acts with 0 alone
       axial_deadband: 0.05  # m/s, keeps a slow terminal closure instead of stalling
       # Lateral-authority attenuation keyed on nose-down pitch: banking swings the boresight by about sin(pitch) per
       # radian of roll (a single-axis gimbal cannot compensate roll); full below start_deg, zero above end_deg.
@@ -197,50 +180,42 @@ interceptor_node_relative_imm_ukf:
       # together.
       gimbal_window_min_deg: 45.0
       gimbal_window_keep_frac: 0.5  # fraction of the FOV half-angle to keep the target within
-      # [LESO profile] rad/s, heading-rate limit: a bearing error becomes an image sweep on a pitch-only camera, and
-      # faster than
-      # the tracker follows, the box lags and the heading loop runs away. 0 = off; binds both backends.
+      # rad/s, heading-rate limit: a bearing error becomes an image sweep on a pitch-only camera, and faster than
+      # the tracker follows, the box lags and the heading loop runs away. 0 = off.
       max_yaw_rate: 0.15
       # FOV keep-in-frame guard: an upper target below the boresight cannot override a ground-launch climb with
       # descent.
       enable_fov_clamp: true  # true: hard-clamp the pitch command to keep the target in the FOV
       fov_keep_margin: 0.65  # fraction of the FOV half-angle to keep the target within
       axial_jerk_max: 12.0  # m/s^3, rate limit on the axial accel command
-      # Speed-scheduled PN of the legacy law: caps the forward speed in a_lat = N*v*lamdot so a high v_des does
-      # not overheat the lateral authority. On the leso backend this caps the quarantine law alone.
-      v_pn_ref: 12.0  # m/s, PN reference speed; never above v_des
+      # m/s, PN reference speed of the airborne quarantine law; never above v_des
+      v_pn_ref: 12.0
       # Attitude reference slew governor: max |d(phi_cmd)/dt| and |d(theta_cmd)/dt|
       max_att_rate: 2.0  # rad/s
       # Attitude reference EMA low-pass (on the reference, not on the rate output)
       att_ref_tc: 0.15  # s
       # Axial speed law: the cruise ceiling above, then the turn-radius cap, the image-size cap and the terminal
-      # speed floor. Turn-radius cap = turn_radius_cap_factor * sqrt(g * tan(tilt) * r).
+      # speed floor. Turn-radius cap = turn_radius_cap_factor * sqrt(g * tan(tilt) * r), on the scale-free range.
       # 1.0 = the physical turn limit, lower brakes sooner (clamped to [0.3, 1.0] in the node)
       turn_radius_cap_factor: 1.0
       # m/s, the speed the craft arrives at: floor after both proximity caps; bounded by v_des; 0 = off. Its
       # range gate below must begin beyond where the turn cap falls to this floor.
       terminal_speed_floor: 30.0
-      terminal_speed_bbox_threshold: 40.0  # px, bbox size the floor requires (imm_ukf backend)
-      # [LESO profile] m, scale-free range (ownship closing speed / optical expansion) inside which the floor may
-      # engage, in place of the pixel threshold, which moves with the target's width; 0 = the floor never engages
+      # m, scale-free range (ownship closing speed / optical expansion) inside which the floor may
+      # engage, in place of a pixel threshold, which would move with the target's width; 0 = the floor never engages
       terminal_speed_range: 44.0
-      # [LESO profile] m/s, closing-speed ceiling while no scale-free range is in hand (the observer's launch
+      # m/s, closing-speed ceiling while no scale-free range is in hand (the observer's launch
       # quarantine: the box's growth lags the launch acceleration); the turn-radius, image and terminal caps wait
       # for it; never above v_des; 0 = none
       quarantine_speed_ceiling: 20.0
-      # [LESO profile] deg, sight-line elevation from which the elevation channel may not command a descent while the
+      # deg, sight-line elevation from which the elevation channel may not command a descent while the
       # target is above (the sight line's rate swings negative near a target orbiting overhead and the channel rails to
       # -a_lat_max of "stop climbing" while the craft is still 10-30 m below; the climb decays and the craft arrives low);
       # 0 = no floor
       vertical_floor_el_deg: 55.0
-      terminal_speed_los_rate_threshold: 0.6  # [LESO profile] rad/s, LOS rate below which the floor engages
-      terminal_brake_range: 5.0  # m, inner radius of the close-range lateral-decay ramp
+      terminal_speed_los_rate_threshold: 0.6  # rad/s, LOS rate below which the floor engages
       terminal_tilt_range: 30.0  # m, below this range the roll clamp and the speed cap use max_tilt_terminal_deg
       a_z_slew: 20.0  # m/s^3, rate limit on the vertical accel command
-      # Close-range lateral attenuation of the legacy PN law (on the leso backend: the quarantine alone): a_lat is
-      # scaled toward the floor over [terminal_brake_range, lateral_decay_start].
-      lateral_decay_floor: 0.4  # a_lat floor at terminal_brake_range (0..1)
-      lateral_decay_start: 25.0  # m, where the attenuation begins; must be > terminal_brake_range
       K_fwd: 2.5  # axial accel gain a_fwd = K_fwd*(v_des - v_fwd)
       # true: toward a target above the craft, a positive axial command (a push) acts along the three-dimensional
       # sight line - its horizontal part along the sight line's azimuth, its upward part added to the vertical
@@ -269,7 +244,7 @@ interceptor_node_relative_imm_ukf:
       # Optional vertical stopping envelope: v*delay + v^2/(2*accel) <= |dz|; zero acceleration disables it.
       vertical_brake_accel: 0.0  # m/s^2; 0 = fly-through interception, no vertical stop before contact
       vertical_brake_delay: 0.5  # s, control-loop delay allowance
-      # Terminal arrival-margin laws (gated on terminal_arrival_range and a known range, not on the envelope
+      # Terminal arrival-margin laws (gated on terminal_arrival_range and a scale-free range in hand, not on the envelope
       # above): (1) vertical: demand |v_z| >= terminal_arrival_margin * |dz| / t_go, in the cascaded altitude
       # track alone; (2) axial: closing speed <= arrival_axial_margin * max(|v_z|, 2 m/s) * r_xy / |dz|, floored
       # at arrival_axial_floor. terminal_arrival_margin 0 turns both off; arrival_axial_margin 0 the axial cap alone.
@@ -282,81 +257,52 @@ interceptor_node_relative_imm_ukf:
       # target's own speed.
       arrival_axial_margin: 0.0
       arrival_axial_floor: 4.0  # m/s, the axial cap never slows the closure below this
-      # [LESO profile] Image-size speed cap, camera- and target-independent: the cap is
-      # max(visual_speed_floor, slope * range), closing speed allowed per metre of range. imm_ukf backend: the node
-      # turns the slope into the per-pixel gain, slope * focal length * estimation.w_guess, the cap gain / bbox_size;
-      # 0 = off (controller.visual_speed_gain is then used as written). leso backend: slope x the scale-free range;
-      # the pixel form is not read.
+      # Image-size speed cap, camera- and target-independent: the cap is
+      # max(visual_speed_floor, slope * range), closing speed allowed per metre of the scale-free range;
+      # 0 = off.
       visual_speed_slope: 1.4554137179594566  # (m/s)/m, closing speed the cap allows per metre of range
-      visual_speed_gain: 0.0  # px*m/s, the per-pixel form of the same cap (imm_ukf backend, slope 0 only)
       # m/s, floor of the image cap; it also bounds the vertical closure by axial speed * |dz| / horizontal range
       visual_speed_floor: 11.0
-      capture_range: 0.5  # m, estimated range within which the intercept counts as complete
-      # m/s^2, lateral observability dither amplitude (imm_ukf backend: it gives the monocular scale a parallax
-      # baseline; off on the leso backend)
-      dither_amp: 0.1
-      dither_freq: 0.3  # Hz, lateral dither frequency
-      dither_min_range: 15.0  # m, no dither inside this range
-      dither_max_bbox: 80.0  # px, no dither once the bbox is at least this large; 0 = off
-      # s, EMA on the range the guidance reads (the scale-free range on the leso backend), feeding the turn-radius cap; 0 = off
+      capture_range: 0.5  # m, scale-free range within which the intercept counts as complete
+      # s, EMA on the range the guidance reads (the scale-free range), feeding the turn-radius cap; 0 = off
       range_smooth_tc: 0.3
 
-    # State estimation: ego-motion from the IMU strapdown preintegration alone (no odometry).
+    # The IMU strapdown (no odometry, no target estimator): the node measures nothing about the target but what
+    # the observer stack does, and its range is the ownship closing speed over the optical expansion.
     estimation:
-      vel_smooth_tc: 0.25  # s, EMA on the relative-velocity estimate; 0 = off
       # true: the attitude is propagated by the gyro over the mission, seeded from the FC attitude before the launch
       gyro_attitude_during_mission: true
-      # Monocular range scale of the IMM-UKF (imm_ukf backend and the radar width handover): with freeze_width
-      # the target width is held at w_guess and the range estimate is focal * w_guess / bbox_size. The leso
-      # backend reads neither: its range is the ownship closing speed over the optical expansion.
-      freeze_width: true
-      # m, target width prior, target- and camera-specific: with freeze_width it sets the estimator's range scale
-      w_guess: 0.8
 
-    # Radar relay (mid-course guidance): an external radar reports the target and the interceptor as world-ENU
-    # nav_msgs/Odometry; the node differences the pair into a relative measurement for the IMM-UKF until vision
-    # takes over in the terminal.
+    # Radar relay (optional, off): an external radar reports the target and the interceptor as world-ENU
+    # nav_msgs/Odometry; the node differences the pair into a delay-compensated relative vector and reads its
+    # bearing for the mid-course while vision delivers nothing, its interceptor velocity as a trim of the
+    # strapdown own velocity, and a cross-check of the boxes before the vision lock. The guidance's range is
+    # never the radar's. Never flown with this guidance: simulator harness only.
     radar:
       enable: false  # false: vision only
       topic_target: "/fpv/radar/target"  # nav_msgs/Odometry of the target
       topic_interceptor: "/fpv/radar/interceptor"  # nav_msgs/Odometry of the interceptor
-      pos_std: 3.0  # m, 1-sigma per axis
-      vel_std: 1.0  # m/s, 1-sigma per axis
       pair_window: 0.15  # s, max stamp skew between the target/interceptor pair
       timeout: 1.0  # s, track age beyond which the radar counts as stale
       max_delay_comp: 0.3  # s, cap on the latency extrapolation
-      max_range: 800.0  # m, range ceiling of the sanitizer while the radar is enabled
-      # Handover to vision: the target width W = bbox_size * r_radar / focal is median-filtered over
-      # handover_frames, then locked as the anchor of the monocular terminal range focal * W / bbox_size.
-      handover_frames: 10  # consecutive radar-validated vision frames required for the lock
-      lock_min_duration: 0.7  # s, the run of frames must also span this long
-      width_window: 1.5  # s, rolling window of the width median (MAD outlier rejection on top)
-      width_min_bbox: 25.0  # px, anchor the width only from a bbox at least this large
-      # multiplicative correction of the locked width for tracker over-bounding, true width / locked width; 1.0 =
-      # none
-      width_scale: 1.0
-      handover_max_range: 200.0  # m, no width from a radar range beyond this
-      # False-positive rejection: every bbox is checked against the radar track before it reaches the filter.
+      # Handover to vision: radar-validated vision frames (handover_frames consecutive, spanning at least
+      # lock_min_duration) lock the guidance on vision; from there the radar is not read.
+      handover_frames: 10
+      lock_min_duration: 0.7  # s
+      # False-positive rejection before the lock: every bbox is checked against the radar bearing.
       bbox_gate: true  # true: reject bboxes inconsistent with the radar track
-      bbox_range_ratio: 2.0  # max ratio of the vision range focal*W/bbox_size to the radar range (once W is locked)
-      width_min: 0.3  # m, lower clamp on the derived target width
-      width_max: 5.0  # m, upper clamp on the derived target width
-      # Terminal vision is pure vision: once locked, the radar is not fused (its position noise would corrupt the
-      # converged range).
-      vel_aid_after_lock: false  # true (experimental): fuse the radar velocity while vision is locked
-      vel_aid_std: 2.5  # m/s, 1-sigma of that aid; lower trusts the radar more
+      # Camera-vs-radar LOS tolerance for the handover; a motion-dependent term (motion_gate_factor * v_perp *
+      # delay / r) is added for moving targets.
+      handover_max_bearing_err: 0.20  # rad
+      motion_gate_factor: 1.0  # safety factor of that term; 0 = fixed gate
       vision_lost_timeout: 1.5  # s, vision gone this long -> the guidance reverts to the radar
       # Ownship velocity aiding: the radar measures what is otherwise an unbounded IMU integral from the trigger.
       own_vel_aiding: true  # true: trim the ownship velocity drift with the radar
       # s, drift-trim time constant; keep >> 1/K_az (the vertical loop needs the high-frequency content)
       own_vel_tc: 5.0
-      # Radar frame -> estimator frame yaw offset: an error flies the interceptor at a constant angle off the target;
-      # read it off the [FRAME] log line.
+      # Radar frame -> guidance frame yaw offset: an error flies the interceptor at a constant angle off the target;
+      # read it off the [FRAME] log line (which also drives the node's online correction of it).
       yaw_offset_deg: 0.0  # deg
-      # Camera-vs-radar LOS tolerance for the handover; a motion-dependent term (motion_gate_factor * v_perp *
-      # delay / r) is added for moving targets.
-      handover_max_bearing_err: 0.20  # rad
-      motion_gate_factor: 1.0  # safety factor of that term; 0 = fixed gate
       # Re-intercept: after a terminal vision loss (not a clean hit) the radar is re-engaged for another pass; acts
       # only when radar.enable is true.
       reintercept_enable: false  # false: off
@@ -364,12 +310,3 @@ interceptor_node_relative_imm_ukf:
       # m, a closest approach within this counts as a hit, no re-attempt; 0 = always re-attempt
       reintercept_kill_range: 1.0
       reintercept_min_range: 15.0  # m, re-engage once the target is back beyond this standoff; 0 = immediately
-      # Width re-anchor: while vision is locked the monocular range is checked against the radar range, and a
-      # sustained disagreement re-locks the width. No-op without a fresh radar track.
-      width_reanchor_enable: true
-      width_reanchor_min_range: 10.0  # m, trust the ratio only beyond this radar range
-      width_reanchor_max_range: 150.0  # m, trust the ratio only inside this radar range
-      width_reanchor_ratio: 1.25  # fire when the median vision/radar range ratio leaves [1/x, x]
-      width_reanchor_window: 2.0  # s, window of sustained disagreement
-      width_reanchor_min_frames: 15  # frames required inside the window
-      width_reanchor_max: 2  # max corrections per mission

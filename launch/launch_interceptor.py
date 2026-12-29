@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 """
-Launch file for the relative IMM-UKF based drone interceptor node.
+Launch file for the drone interceptor node (the leso guidance: observer stack + controller).
 """
 
 import os
@@ -59,8 +59,8 @@ def _launch_setup(context):
 
     interceptor_node = Node(
         package='drone_interceptor',
-        executable='interceptor_node_relative_imm_ukf',
-        name='interceptor_node_relative_imm_ukf',
+        executable='interceptor_node',
+        name='interceptor_node',
         output='screen',
         parameters=[
             LaunchConfiguration('parameters'),
@@ -80,11 +80,11 @@ def generate_launch_description():
     pkg_dir = get_package_share_directory('drone_interceptor')
 
     # Path to the parameters file
-    config_file = os.path.join(pkg_dir, 'config', 'relative_imm_ukf_params.yaml')
+    config_file = os.path.join(pkg_dir, 'config', 'interceptor_params.yaml')
     parameters_arg = DeclareLaunchArgument(
         'parameters',
         default_value=config_file,
-        description='Relative IMM-UKF parameters file (defaults to the packaged profile).'
+        description='Interceptor parameters file (defaults to the packaged profile).'
     )
 
     # Declare a launch argument to switch between simulation and real mode. A simulation launch
@@ -95,7 +95,7 @@ def generate_launch_description():
         description='Set to True to run in simulation mode, False for real hardware.'
     )
 
-    # Radar relay mid-course guidance (see the radar block in relative_imm_ukf_params.yaml)
+    # Radar relay mid-course guidance (see the radar block in interceptor_params.yaml)
     use_radar_arg = DeclareLaunchArgument(
         'use_radar',
         default_value='False',
@@ -103,13 +103,13 @@ def generate_launch_description():
     )
 
     # Arbitrary node parameter overrides ("k=v,k=v"; float/bool/string inferred) applied AFTER
-    # the yaml file — used by run_scenario.sh to raise max_tilt to 95 deg for the dive/bench-rig
+    # the yaml file — used by run_scenario.sh to raise the tilt caps to 95 deg for the dive/bench-rig
     # scenarios of the quaternion attitude layer.
     extra_params_arg = DeclareLaunchArgument(
         'extra_params',
         default_value='',
         description='Comma-separated node parameter overrides k=v (float/bool/string), '
-                    'e.g. "controller.max_tilt_deg=95.0,controller.max_tilt_terminal_deg=95.0"')
+                    'e.g. "physics.max_tilt_deg=95.0,physics.max_tilt_terminal_deg=95.0"')
 
     reintercept_arg = DeclareLaunchArgument(
         'radar_reintercept_enable',

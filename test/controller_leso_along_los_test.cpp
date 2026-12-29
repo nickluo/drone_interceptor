@@ -35,11 +35,11 @@ namespace
 
     AdvancedHybridController controller(double a_z_slew = 20.0)
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, 20.0, 65.0, HALF_V,
+        AdvancedHybridController c(5.0, 5.0, 20.0, 65.0, HALF_V,
                                    36.0 * DEG, 0.65, 12.0, true,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);   // a_z_limit 12.0
+        c.set_guidance_tuning(2.0, 4.0, 12.0);   // a_z_limit 12.0
         c.set_terminal_arrival(0.0, 35.0);   // arrival laws off: the speed law alone sets a_fwd
         c.set_a_z_slew(a_z_slew);
         return c;
@@ -61,14 +61,15 @@ namespace
 
     // One tick at time t on a vehicle at RANGE from a target `el` above the horizontal, flying
     // 16 m/s toward it, with attitude R. `los_el` is the controller's own elevation input (it
-    // differs from the observer's lam_el wherever the two estimators disagree).
+    // differs from the observer's lam_el wherever the measured sight line and the observer's
+    // filtered elevation disagree).
     Tick step(AdvancedHybridController &c, double t, const LesoInput &leso, double el, double los_el,
               const Eigen::Matrix3d &R = Eigen::Matrix3d::Identity())
     {
         const Eigen::Vector3d relative(RANGE * std::cos(el), 0.0, RANGE * std::sin(el));
-        c.compute_control(R, 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
-                          los_el, t, 16.0, 35.0, 0.0, 0.0, 0.0, Eigen::Vector3d::Zero(),
-                          std::numeric_limits<double>::quiet_NaN(), false, false, leso);
+        c.compute_control(R, 0.0, 0.0, relative,
+                          los_el, t, 16.0, 0.0, 0.0, Eigen::Vector3d::Zero(),
+                          std::numeric_limits<double>::quiet_NaN(), leso);
         return {c.last_debug_.a_along, c.last_debug_.a_fwd, c.last_debug_.a_z, c.last_debug_.tilt_fwd_raw};
     }
 
@@ -84,7 +85,8 @@ namespace
     {
         LesoInput leso;
         leso.active = true;
-        leso.backend = true;
+        leso.range_valid = true;   // the node has a range in hand only once the observer is active; the
+                                   // range-keyed laws (terminal tilt, speed caps) read it - the same code
         leso.a_el = a_el;          // m/s^2 along e_el
         leso.lam_el = el;
         leso.vertical_pn = vertical_pn;
@@ -147,7 +149,7 @@ int main()
     near(flat.a_along, 0.0, 1e-12, "level target: no along-LOS part");
 
     // ---- 7. the part is built from the OBSERVER's lam_el, the vertical part's own elevation ------
-    // (not the controller's los_el input, which the legacy el term uses).
+    // (not the controller's los_el input, which the cascade's additive el term uses).
     {
         auto c = controller();
         const Tick observer_el = step(c, 0.0, elevation(5.0, EL, true), EL, 50.0 * DEG);

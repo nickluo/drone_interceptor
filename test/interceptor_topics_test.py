@@ -16,6 +16,7 @@ from rclpy.context import Context
 import yaml
 
 
+NODE_NAME = "interceptor_node"
 DEFAULT_TOPICS = {
     "imu": "/mavros/imu/data",
     "bbox": "/fpv/target_bbox",
@@ -41,20 +42,30 @@ PUBLICATIONS = {
     "control": "quadrotor_msgs/msg/ControlCommand",
     "mission_state": "std_msgs/msg/Bool",
 }
+# The radar relay (radar.enable): each object's world pose and velocity as an Odometry.
+RADAR_TOPICS = {"radar_target": "/fpv/radar/target", "radar_own": "/fpv/radar/interceptor"}
+RADAR_SUBSCRIPTIONS = {"radar_target": "nav_msgs/msg/Odometry", "radar_own": "nav_msgs/msg/Odometry"}
+# The observer's diagnostics stream (leso.debug_topic; empty = off).
+DEBUG_TOPICS = {"leso_debug": "/fpv/leso/debug"}
+DEBUG_PUBLICATIONS = {"leso_debug": "std_msgs/msg/Float64MultiArray"}
 # The node refuses to start without valid camera intrinsics (fov_deg or K matrix); topic-wiring
 # runs that don't exercise vision still need a minimal valid camera block.
 MINIMAL_CAMERA = {"camera": {"fov_deg": 60.0}}
 
 
-class RelativeImmUkfTopicsTest(unittest.TestCase):
+class InterceptorTopicsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.domain = int(os.environ.get("ROS_DOMAIN_ID", "178"))
         cls.context = Context()
         rclpy.init(context=cls.context, domain_id=cls.domain)
-        cls.probe = rclpy.create_node("relative_imm_ukf_topics_probe", context=cls.context)
-        cls.binary = Path(get_package_prefix("drone_interceptor")) / (
-            "lib/drone_interceptor/interceptor_node_relative_imm_ukf")
+        cls.probe = rclpy.create_node("interceptor_topics_probe", context=cls.context)
+        # The node binary and the package's share directory come from the ament index of the
+        # installed workspace; INTERCEPTOR_NODE_BIN and INTERCEPTOR_PKG_SHARE override them for a
+        # check of the build tree before the install step.
+        cls.binary = Path(os.environ.get("INTERCEPTOR_NODE_BIN")
+                          or Path(get_package_prefix("drone_interceptor")) / "lib/drone_interceptor" / NODE_NAME)
+        cls.share = Path(os.environ.get("INTERCEPTOR_PKG_SHARE") or get_package_share_directory("drone_interceptor"))
 
     @classmethod
     def tearDownClass(cls):
@@ -81,7 +92,7 @@ class RelativeImmUkfTopicsTest(unittest.TestCase):
                         text = output.read()
                         if process.poll() is not None:
                             self.fail(f"controller exited {process.returncode}:\n{text}")
-                        if "Relative IMM-UKF node ready" in text:
+                        if "Interceptor node ready" in text:
                             break
                         time.sleep(.05)
                     else:
@@ -97,39 +108,37 @@ class RelativeImmUkfTopicsTest(unittest.TestCase):
                             process.wait(timeout=5)
                             self.fail("controller did not stop after SIGINT")
 
-    def assert_topics(self, expected, namespace="/"):
+    def assert_topics(self, expected, namespace="/", subscriptions=SUBSCRIPTIONS, publications=PUBLICATIONS):
+        """Waits until the node shows every endpoint of `subscriptions` / `publications` (key ->
+        message type, the name being expected[key]), then checks that the node's graph is exactly
+        that set."""
         deadline = time.monotonic() + 5
-        subscriptions, publications = {}, {}
+        found_subscriptions, found_publications = {}, {}
         while time.monotonic() < deadline:
-            if ("interceptor_node_relative_imm_ukf", namespace) not in (
-                    self.probe.get_node_names_and_namespaces()):
+            if (NODE_NAME, namespace) not in self.probe.get_node_names_and_namespaces():
                 time.sleep(.05)
                 continue
-            subscriptions = dict(self.probe.get_subscriber_names_and_types_by_node(
-                "interceptor_node_relative_imm_ukf", namespace))
-            publications = dict(self.probe.get_publisher_names_and_types_by_node(
-                "interceptor_node_relative_imm_ukf", namespace))
-            if all(subscriptions.get(expected[key]) == [value]
-                   for key, value in SUBSCRIPTIONS.items()) and all(
-                       publications.get(expected[key]) == [value]
-                       for key, value in PUBLICATIONS.items()):
-                self.assertEqual(set(subscriptions) - {"/parameter_events"},
-                                 {expected[key] for key in SUBSCRIPTIONS})
-                self.assertEqual(set(publications) - {"/parameter_events", "/rosout"},
-                                 {expected[key] for key in PUBLICATIONS})
+            found_subscriptions = dict(self.probe.get_subscriber_names_and_types_by_node(NODE_NAME, namespace))
+            found_publications = dict(self.probe.get_publisher_names_and_types_by_node(NODE_NAME, namespace))
+            if all(found_subscriptions.get(expected[key]) == [value]
+                   for key, value in subscriptions.items()) and all(
+                       found_publications.get(expected[key]) == [value]
+                       for key, value in publications.items()):
+                self.assertEqual(set(found_subscriptions) - {"/parameter_events"},
+                                 {expected[key] for key in subscriptions})
+                self.assertEqual(set(found_publications) - {"/parameter_events", "/rosout"},
+                                 {expected[key] for key in publications})
                 return
             time.sleep(.05)
-        self.fail(f"expected {expected}; subscriptions={subscriptions}; publications={publications}")
+        self.fail(f"expected {expected}; subscriptions={found_subscriptions}; publications={found_publications}")
 
     def test_defaults_preserve_existing_endpoint_names(self):
         with self.running_node(parameters=MINIMAL_CAMERA):
             self.assert_topics(DEFAULT_TOPICS)
 
     def test_packaged_yaml_controls_endpoint_names(self):
-        config = Path(get_package_share_directory("drone_interceptor")) / (
-            "config/relative_imm_ukf_params.yaml")
-        parameters = yaml.safe_load(config.read_text())[
-            "interceptor_node_relative_imm_ukf"]["ros__parameters"]
+        config = self.share / "config" / "interceptor_params.yaml"
+        parameters = yaml.safe_load(config.read_text())["interceptor_node"]["ros__parameters"]
         with self.running_node(parameters=parameters):
             self.assert_topics(parameters["topics"])
 
@@ -146,6 +155,18 @@ class RelativeImmUkfTopicsTest(unittest.TestCase):
                 extra=("-r", "__ns:=/topic_test", "-r", "configured/gimbal:=/remapped/gimbal"),
                 parameters={"topics": topics, **MINIMAL_CAMERA}):
             self.assert_topics(expected, "/topic_test")
+
+    def test_radar_enable_adds_the_relay_subscriptions_alone(self):
+        """radar.enable: the relay's two feeds, and nothing else new."""
+        with self.running_node(parameters={"radar": {"enable": True}, **MINIMAL_CAMERA}):
+            self.assert_topics({**DEFAULT_TOPICS, **RADAR_TOPICS},
+                               subscriptions={**SUBSCRIPTIONS, **RADAR_SUBSCRIPTIONS})
+
+    def test_leso_debug_topic_adds_the_debug_publication_alone(self):
+        """leso.debug_topic: the observer's diagnostics array, and nothing else new."""
+        with self.running_node(parameters={"leso": {"debug_topic": DEBUG_TOPICS["leso_debug"]}, **MINIMAL_CAMERA}):
+            self.assert_topics({**DEFAULT_TOPICS, **DEBUG_TOPICS},
+                               publications={**PUBLICATIONS, **DEBUG_PUBLICATIONS})
 
 
 if __name__ == "__main__":

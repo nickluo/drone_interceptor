@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-click: run every IMM-UKF sim scenario and print a summary table.
+# One-click: run every sim scenario and print a summary table.
 #
 # Vision scenarios run on the default ROS_DOMAIN_ID. Radar scenarios run on an isolated domain
 # (RADAR_DOMAIN below) so they do not collide with a possibly-running airsim_tracker/radar_launch.py
@@ -16,7 +16,7 @@ set -u
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
-VISION_SCENARIOS=(nominal maneuvering crossing dropout noise wrong_w)
+VISION_SCENARIOS=(nominal maneuvering crossing dropout noise orbit_5 orbit_8)
 RADAR_SCENARIOS=(radar_relay radar_maneuver radar_falsepos radar_far radar_only radar_close radar_reintercept radar_overbound)
 RADAR_DOMAIN=137
 
@@ -39,7 +39,7 @@ parse_and_record() {
     intercepted=$(grep -i 'Intercepted:' "$f" | awk '{print $2}')
     minr=$(grep -i 'Min range:' "$f" | awk '{print $3}')
     # Exact label match: other summary lines can legitimately contain the substring "nan"
-    # (e.g. "Dither 0.2-0.4Hz frac ...: nan" when the close-range segment is too short to FFT).
+    # (e.g. "Lateral 0.2-0.4Hz frac ...: nan" when the close-range segment is too short to FFT).
     nan=$(grep -i '^NaN commands:' "$f" | awk '{print $3}')
     mtime=$(stat -c '%y' "$f" | cut -d. -f1)
     if [ "$intercepted" = "True" ] && [ "$nan" = "0" ]; then

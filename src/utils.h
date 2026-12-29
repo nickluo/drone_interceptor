@@ -14,7 +14,7 @@
 using Vector6d = Eigen::Matrix<double, 6, 1>;
 using Matrix6d = Eigen::Matrix<double, 6, 6>;
 
-// Clamp `value` to [low, high]. Shared by the IMM-UKF estimator, the controller and the node.
+// Clamp `value` to [low, high]. Shared by the controller and the node.
 inline double clamp(double value, double low, double high) {
     return std::max(low, std::min(high, value));
 }

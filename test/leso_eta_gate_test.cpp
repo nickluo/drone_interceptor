@@ -146,7 +146,7 @@ namespace
         // (the target starts at 60 m: 0.6 s of noisy frames), so the expansion keeps its error of up
         // to 20 % for the settling time and the six frames up to the restart's first fit, in place of
         // the ungated's 2-5 x; the restart's first fits are over 0.2-0.43 s of 2 % noise: within 35 %.
-        // The width held for b0 stays at the old level through the skip and takes the new level with
+        // The carried width stays at the old level through the skip and takes the new level with
         // the first frame stored after it.
         struct Far { double atR, factor, v; const char* name; };
         const Far far[] = {{50.0, 1.12, 15.0, "+12 % at 50 m, 15 m/s"}, {48.0, 1.20, 15.0, "+20 % at 48 m, 15 m/s"},
@@ -190,7 +190,7 @@ namespace
             check(worstRestart < 0.35 && worstRestart <= worstOffRestart, msg);
             std::snprintf(msg, sizeof msg, "level step %s: from 0.5 s after the restart on within 25 %% (%.1f %% against %.1f %% ungated)", c.name, 100 * worstLater, 100 * worstOffLater);
             check(worstLater < 0.25, msg);
-            std::snprintf(msg, sizeof msg, "level step %s: the width held for b0 stays at the box's old level through the skip, within 12 %% of it (%.1f %%)", c.name, 100 * widthOldLevel);
+            std::snprintf(msg, sizeof msg, "level step %s: the carried width stays at the box's old level through the skip, within 12 %% of it (%.1f %%)", c.name, 100 * widthOldLevel);
             check(widthOldLevel < 0.12, msg);
             std::printf("  [info] level step %s, skipped: worst eta error carried %.1f %% (ungated %.1f %%), restart %.1f %% (%.1f %%), later %.1f %% (%.1f %%)\n", c.name,
                         100 * worstCarried, 100 * worstOffCarried, 100 * worstRestart, 100 * worstOffRestart, 100 * worstLater, 100 * worstOffLater);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ROS2 simulation node for testing InterceptorNodeRelativeIMMUKF (real C++ node).
+ROS2 simulation node for testing the interceptor node (the real C++ node).
 
 Publishes:
   /fpv/odom          (nav_msgs/Odometry, BEST_EFFORT)  @ 100 Hz — UAV ego state
@@ -25,19 +25,22 @@ Usage (one shot, on the harness profile the scenarios were tuned on):
 
 Usage (two terminals, by hand). use_simulation:=True is what zeroes imu_bias for the bias-free
 IMU published here, and the node must run on the HARNESS profile - not on
-config/relative_imm_ukf_params.yaml, which is the real machine's profile (real camera, calibrated
+config/interceptor_params.yaml, which is the real machine's profile (real camera, calibrated
 accelerometer bias). PKG=$(ros2 pkg prefix drone_interceptor)/share/drone_interceptor:
-  ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=True \
+  ros2 launch drone_interceptor launch_interceptor.py use_simulation:=True \
       parameters:=$PKG/config/harness_params.yaml                        # terminal 1
   python3 ros2_sim_node.py --scenario nominal --node-params $PKG/config/harness_params.yaml   # 2
 
   # radar relay mid-course guidance (target starts outside the camera FOV):
-  ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=True use_radar:=True \
+  ros2 launch drone_interceptor launch_interceptor.py use_simulation:=True use_radar:=True \
       parameters:=$PKG/config/harness_params.yaml
   python3 ros2_sim_node.py --scenario radar_relay --node-params $PKG/config/harness_params.yaml
 
-Scenarios: nominal, crossing, maneuvering, dropout, noise, wrong_w,
-           radar_relay, radar_far, radar_maneuver, radar_only, radar_overbound
+Scenarios: nominal, crossing, maneuvering, dropout, noise,
+           radar_relay, radar_far, radar_maneuver, radar_only, radar_falsepos,
+           radar_reintercept, radar_overbound, radar_close,
+           orbit_5, orbit_8, terminal_v10/v15/v20, terminal_v15_cross, dive,
+           rig_pitch_sweep, rig_90_sweep
 """
 
 import argparse
@@ -82,13 +85,13 @@ def _node_params_path():
 def _read_params(path):
     with open(path) as handle:
         doc = yaml.safe_load(handle)
-    return doc.get('interceptor_node_relative_imm_ukf', {}).get('ros__parameters', {})
+    return doc.get('interceptor_node', {}).get('ros__parameters', {})
 
 
 def _load_yaml_config():
     """Load the interceptor profile the harness runs on, so the sim's image model (camera,
     physics) matches the node without manual alignment. That is config/harness_params.yaml - a
-    frozen copy of what config/relative_imm_ukf_params.yaml held before it became the real
+    frozen copy of what the main profile held before it became the real
     machine's profile (2026-12-07) - unless --node-params names the file the node was launched
     with. Tries: (1) --node-params (must be readable), (2) next to this script (../config/),
     (3) the install share dir. Falls back to the hardcoded defaults below if none is found."""
@@ -162,7 +165,7 @@ R_B2C = R_B2C_BASE.copy()              # updated in-place each control step from
 def Rx(a):
     c, s = math.cos(a), math.sin(a)
     return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
-INTERCEPT_RANGE = 1.0   # sync with sim_test_relative_imm_ukf.py (was 2.0)
+INTERCEPT_RANGE = 1.0   # m, the harness's hit radius
 
 
 def clamp(v, lo, hi):
@@ -175,7 +178,7 @@ def detect_reopen(ranges, r0):
     threshold); a fragile one closes, overshoots, and the range climbs back before
     a later pass finally connects. After the range first drops below 50% of the
     initial range, did it climb back above 60% of it? (max(ranges) alone is NOT a
-    reopen signal — it is just the initial range.) Mirrors sim_test_relative_imm_ukf.py.
+    reopen signal — it is just the initial range.)
     """
     if r0 < 1.0 or len(ranges) < 2:
         return False
@@ -360,7 +363,7 @@ SCENARIOS = {
         uav_init=[0.0, 0.0, 10.0], uav_yaw=0.0,
         sim_time=30.0, noise_pos=1.5, noise_size=2.0,
         target_width=1.5, dropout=None),
-    # 'maneuvering' == sim_test_relative_imm_ukf.py scenario 7 (maneuvering_v20): same coordinated-
+    # 'maneuvering': a coordinated-
     # turn target (omega=0.3, r=15, start [45,0,10]). In this harness the pursuer's v_des comes from
     # the profile the node runs on (config/harness_params.yaml: 20 m/s), which is exactly scenario 7's high-speed intent — so this single
     # entry already covers scenario 7 (no separate duplicate needed). sim_test's scenario 3 uses the
@@ -384,17 +387,11 @@ SCENARIOS = {
         uav_init=[0.0, 0.0, 10.0], uav_yaw=0.0,
         sim_time=30.0, noise_pos=5.0, noise_size=6.0,
         target_width=1.5, dropout=None),
-    'wrong_w': dict(
-        target_init=[40.0, 0.0, 10.0],
-        vel_fn=lambda t: [0.0, 0.0, 0.0],
-        uav_init=[0.0, 0.0, 10.0], uav_yaw=0.0,
-        sim_time=30.0, noise_pos=1.5, noise_size=2.0,
-        target_width=0.8, dropout=None),
     # --- Radar relay scenarios -------------------------------------------------------------
     # The target starts OUTSIDE the camera FOV (bearing beyond the horizontal half-FOV) and at a
     # range where a real detector could not resolve it anyway (detect_min_size gates the bbox on
     # apparent size). Guidance must therefore run on the radar relay until the target is both in
-    # frame and large enough, at which point the width handover arms the vision terminal phase.
+    # frame and large enough, at which point the radar -> vision handover arms the vision phase.
     'radar_relay': dict(
         target_init=[120.0, 95.0, 25.0],
         vel_fn=lambda t: [-4.0, -3.0, 0.0],
@@ -427,7 +424,7 @@ SCENARIOS = {
         target_width=1.5, dropout=None,
         detect_min_size=1e9, radar=True),
     # Detector false positives at a random bearing and size, as observed in AirSim. The radar
-    # consistency gate must reject them: fusing one is enough to walk the monocular width off.
+    # consistency gate must reject them: one of them fed to the observer swings its line of sight.
     'radar_falsepos': dict(
         target_init=[120.0, 95.0, 25.0],
         vel_fn=lambda t: [-4.0, -3.0, 0.0],
@@ -450,13 +447,10 @@ SCENARIOS = {
         target_width=1.5, dropout=(5.5, 10.5),
         detect_min_size=25.0, radar=True),
 
-    # Over-bounding tracker vs the width lock + the W re-anchor safety net. The bbox is inflated
-    # 1.6x until t=8s (covering the handover, which locks ~0.4s after first vision), so W locks at
-    # ~1.6x truth and the monocular range is over-estimated by ~1.6x — the exact "thinks it's far,
-    # actually close, dither stays armed" field failure. When the factor reverts at 8s, the
-    # still-tracking radar disagrees with r_vis = focal*W/bbox by a sustained ~1.6x and
-    # [W-REANCHOR] must repair the lock mid-flight (window: 8s -> ~9.6s, before the ~10.5s
-    # intercept). The bbox-px + radar dither gates independently stop the serpentine throughout.
+    # Over-bounding tracker: the bbox is inflated 1.6x until t=8s, then steps back to its true
+    # size - a box level step of the kind a tracker's re-initialisation makes. The expansion
+    # estimator's gate and settling skip must keep the step out of its fits (the scale-free
+    # range would otherwise drop to 1/1.6 of the truth and jump back), with the radar relay on.
     'radar_overbound': dict(
         target_init=[120.0, 95.0, 25.0],
         vel_fn=lambda t: [-4.0, -3.0, 0.0],
@@ -466,11 +460,10 @@ SCENARIOS = {
         detect_min_size=25.0, radar=True,
         bbox_overbound=1.6, bbox_overbound_until=8.0),
 
-    # ---- LESO backend A/B scenarios (mirror prototype/sim_test_leso.py) ------
-    # AirSim balloon ceiling (radius 10, 5 m/s) and headroom (8 m/s) orbits —
-    # the high-dynamic class the LESO backend targets. Run both backends:
-    #   ./run_scenario.sh orbit_5                              # IMM-UKF baseline
-    #   ./run_scenario.sh orbit_5 extra_params:=guidance.backend=leso
+    # ---- High-dynamic orbit scenarios (mirror prototype/sim_test_leso.py) ------
+    # AirSim balloon ceiling (radius 5, 5 m/s) and headroom (8 m/s) orbits - the
+    # high-dynamic class the observer's laws target.
+    #   ./run_scenario.sh orbit_5
     'orbit_5': dict(
         target_init=[60.0, 0.0, 12.0],
         vel_fn=lambda t: [-5.0 * math.sin(0.5 * t), 5.0 * math.cos(0.5 * t), 0.0],
@@ -597,7 +590,7 @@ def target_init_for_fov(scenario, fov_name):
 # ============================================================================
 class SimNode(Node):
     def __init__(self, scenario_name, scenario):
-        super().__init__('imm_ukf_sim_node')
+        super().__init__('interceptor_sim_node')
         self.scenario_name = scenario_name
         self.scenario = scenario
         self.get_logger().info(f"Scenario: {scenario_name}")
@@ -795,8 +788,8 @@ class SimNode(Node):
         gmsg.orientation.x = float(x)
         gmsg.orientation.y = float(y)
         gmsg.orientation.z = float(z)
-        # angular_velocity / orientation_covariance are NOT consumed by the IMM-UKF node (it runs its
-        # own IMM-UKF + body-IMU strapdown). Populated best-effort for contract consistency with
+        # angular_velocity / orientation_covariance are NOT consumed by the interceptor node (it
+        # runs its own IMU strapdown). Populated best-effort for contract consistency with
         # AirSim, which reads them: body rate as the camera-rate approximation, and the
         # camera world euler (r,p,y) packed into the covariance[0:3] slots.
         gmsg.angular_velocity.x = float(self.uav.omega[0])
@@ -972,12 +965,12 @@ class SimNode(Node):
         self.save_results()
         raise SystemExit(0)
 
-    def _dither_close_metrics(self):
-        """Dither activity inside true range < 15 m: (mean |v_lat| m/s, 0.2-0.4 Hz power fraction).
+    def _lateral_close_metrics(self):
+        """Lateral weave inside true range < 15 m: (mean |v_lat| m/s, 0.2-0.4 Hz power fraction).
 
-        v_lat is the ownship velocity perpendicular to the TRUE LOS (xy plane) — the dither drives
-        exactly this. A dither that stays armed at close range because the monocular range is
-        over-estimated shows up as a high value; with the close gates working it collapses.
+        v_lat is the ownship velocity perpendicular to the TRUE LOS (xy plane): a lateral weave
+        in the terminal window shows up as a high value. (Until 2026-12-28 this measured the
+        observability dither of the node's imm_ukf backend, which had to stop at close range.)
         Returns (nan, nan) when the segment is too short to FFT (< 17 samples).
         """
         try:
@@ -1033,11 +1026,10 @@ class SimNode(Node):
         max_los = max(self.log['los_rate']) if self.log['los_rate'] else 0.0
         r0 = self.log['range'][0] if self.log['range'] else 0.0
         single_pass = not detect_reopen(self.log['range'], r0)
-        # Dither activity in the close-range terminal window (true range < 15 m): mean lateral
-        # velocity perpendicular to the LOS + its 0.2-0.4 Hz spectral fraction (the dither band,
-        # same math as analyze_radar_scenario.py). A dither that stays armed at close range
-        # (over-estimated monocular range) shows up as a high value here.
-        dither_vlat, dither_frac = self._dither_close_metrics()
+        # Lateral weave in the close-range terminal window (true range < 15 m): mean lateral
+        # velocity perpendicular to the LOS + its 0.2-0.4 Hz spectral fraction (same math as
+        # analyze_radar_scenario.py).
+        weave_vlat, weave_frac = self._lateral_close_metrics()
         with open(sum_path, 'w') as f:
             f.write(f"Scenario: {self.scenario_name}\n")
             f.write(f"Intercepted: {self.intercepted}\n")
@@ -1048,10 +1040,10 @@ class SimNode(Node):
             f.write(f"Final range: {final_range:.2f}m\n")
             f.write(f"Max LOS rate: {max_los:.4f}rad/s\n")
             f.write(f"NaN commands: {self.log['nan_count']}\n")
-            if np.isfinite(dither_vlat):
-                f.write(f"Dither |v_lat| mean (true r<15m): {dither_vlat:.2f}m/s\n")
-                if np.isfinite(dither_frac):
-                    f.write(f"Dither 0.2-0.4Hz frac (true r<15m): {dither_frac:.3f}\n")
+            if np.isfinite(weave_vlat):
+                f.write(f"Lateral |v_lat| mean (true r<15m): {weave_vlat:.2f}m/s\n")
+                if np.isfinite(weave_frac):
+                    f.write(f"Lateral 0.2-0.4Hz frac (true r<15m): {weave_frac:.3f}\n")
             if self.radar_enabled:
                 f.write(f"Radar relay: enabled ({RADAR_RATE:.0f}Hz, "
                         f"{RADAR_POS_NOISE:.1f}m+{RADAR_RANGE_NOISE_FRAC*100:.1f}%/range noise, "
@@ -1101,7 +1093,7 @@ def main():
                         help='override the detector minimum bbox size (px); 0 = always detect')
     parser.add_argument('--bbox_overbound', type=float, default=None,
                         help='multiply the published bbox size by this factor (simulate an '
-                             'over-bounding tracker -> inflated W lock -> over-estimated range)')
+                             'over-bounding tracker -> a box level step for the expansion estimator)')
     parser.add_argument('--bbox_overbound_until', type=float, default=None,
                         help='revert the bbox_overbound factor to 1.0 after this sim time (s)')
     parser.add_argument('--v_entry', type=float, default=None,

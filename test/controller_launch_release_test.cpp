@@ -35,12 +35,12 @@ namespace
     AdvancedHybridController controller()
     {
         const double half_v = std::atan((960.0 / 1536.0) * std::tan(36.0 * M_PI / 180.0));
-        AdvancedHybridController c(3.5, 5.0, 5.0, 20.0, 65.0, half_v,
+        AdvancedHybridController c(5.0, 5.0, 20.0, 65.0, half_v,
                                    36.0 * M_PI / 180.0, 0.65, 12.0, true,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_gimbal(true);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);
+        c.set_guidance_tuning(2.0, 4.0, 12.0);
         return c;
     }
 
@@ -61,15 +61,14 @@ namespace
         double t() const { return k * DT; }
     };
 
-    // One control tick: [thrust, wx, wy, wz].
+    // One control tick: [thrust, wx, wy, wz]; the observer inactive, as in a launch (no scale-free
+    // range in hand).
     std::vector<double> tick(AdvancedHybridController& c, const State& s)
     {
         const Eigen::Vector3d relative(30.0, 0.0, s.dz);
         const double elevation = std::atan2(s.dz, 30.0);
-        return c.compute_control(s.R, 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
-                                 elevation, s.t(), 0.0, 35.0, s.v_z, 0.0, 0.0,
-                                 Eigen::Vector3d::Zero(), elevation, false, false, LesoInput(), s.v_own,
-                                 s.f_axis);
+        return c.compute_control(s.R, 0.0, 0.0, relative, elevation, s.t(), 0.0, s.v_z, 0.0,
+                                 Eigen::Vector3d::Zero(), elevation, LesoInput(), s.v_own, s.f_axis);
     }
 
     // The accelerometer's reading on the latch: the craft does not move, the latch makes up the rest.

@@ -16,32 +16,43 @@ Boundaries: code/commits/PRs written normal.
 
 # drone_interceptor — Agent Instructions
 
-Vision-based drone interception. Single ROS2 node: relative IMM-UKF target estimator + analytical PN/IBVS controller. (The former acados NMPC variants — quaternion and dual-quaternion — were removed; history is in git.)
+Vision-based drone interception. Single ROS2 node (`interceptor_node`): an observer stack (per-angle LESO on the de-rotated line of sight, the optical expansion, the scale-free range) + analytical controller (proportional navigation on the measured bearing rate until the observer is active, then its channel commands). No target estimator. (The former acados NMPC variants — quaternion and dual-quaternion — were removed; history is in git.)
 
 ## Architecture
 
 ```
-InterceptorNodeRelativeIMMUKF : public rclcpp::Node  — 10D target state, IMM-UKF, PN+IBVS controller, NO acados
-utils.h                       — MissionStateMachine + fixed-size Eigen aliases (header-only)
-guidance_limits.h             — bounded axial speed / terminal speed floor / vision-range helpers
-imu_strapdown.h               — gyro attitude integration
-camera_pose_history.h         — timestamped camera orientation ring buffer (delay compensation)
+InterceptorNode : public rclcpp::Node — ROS wiring, IMU strapdown, vision gate, radar relay, control timer, NO acados
+leso_guidance.h                — observer stack: MultiRateLESO3 (per LOS angle), EtaSlopeEstimator, LesoStack (header-only)
+advanced_hybrid_controller.h   — AdvancedHybridController: the guidance laws + attitude/thrust allocation (header-only)
+utils.h                        — MissionStateMachine + fixed-size Eigen aliases (header-only)
+guidance_limits.h              — pixelToLosNav, axial-speed / terminal speed floor / fly-through-anchor helpers
+imu_strapdown.h                — gyro attitude integration
+camera_pose_history.h          — timestamped camera orientation ring buffer (delay compensation)
+attitude_increment_inserter.h  — simulator attitude increments, inserted at their own time
 ```
 
-### Relative IMM-UKF node
+### Interceptor node
 
-- `InterceptorNodeRelativeIMMUKF : public rclcpp::Node` — fully standalone, no base class
+- `InterceptorNode : public rclcpp::Node` — fully standalone, no base class; the package's one node
+  (`src/interceptor_node.{h,cpp}`, `launch/launch_interceptor.py`, yaml top-level key `interceptor_node:`,
+  ready line `Interceptor node ready (leso guidance, ODOMETRY-FREE, IMU strapdown).`)
 - **No acados solver** — links only `m`. No codegen step needed.
-- **10D target state** `[pos(3) vel(3) acc(3) width(1)]` — RELATIVE state (target − ownship) in a
-  gravity-aligned world frame G; ownship motion enters as an exogenous IMU-preintegrated input
-- **IMM with 3 motion models**: Singer (mode 0), Coordinated Turn/CT (mode 1), Rotor — pure accel-relaxation, no drag term (mode 2)
-- **UKF**: `UnscentedKalmanFilter10D`, 2N+1 sigma points, `robust_cholesky` (LLT fallback to eigendecomp)
-- **Measurement**: 3D pixel `[u, v, size]` from bbox → pinhole projection `h_meas_pixel`
-- **IMU strapdown**: preintegration (alpha/beta) for ego-motion; the accelerometer bias is the `imu_bias` parameter (offline calibration, `test/imu_bias_calibration.py`)
-- **Odometry-free**: ego-motion from IMU only; the controller's lateral observability dither provides the
-  parallax baseline that makes monocular depth/scale observable
-- **Controller**: PN (proportional navigation) + IBVS, FOV keep-in-frame guard, soft-start ramp, axial jerk limit,
-  ground-launch boost (the launch block's first six keys: `enable`, `thrust_g`, `release_accel`,
+- **What the node measures about the target** — only what the observer stack does: the measured sight line
+  (pixel + matched camera pose, `pixelToLosNav` in `src/guidance_limits.h`) and the box's growth (the
+  optical expansion = slope of ln size, `EtaSlopeEstimator`). No estimator state, no width prior; the
+  one range is the scale-free `R_sf = Vc_own / eta` (below). (Until 2026-12-28 the node also carried a
+  relative IMM-UKF estimator and a second guidance backend over it; both are gone, and with them the
+  IMU dv/width plumbing, the observability dither, the pixel gates, the target-axial feed-forward,
+  the close-range lateral decay and the size-Kalman expansion filter.)
+- **IMU strapdown**: odometry-free ego-motion from the IMU alone — orientation → attitude
+  (`estimation.gyro_attitude_during_mission`: gyro-propagated over the mission, seeded from the FC
+  attitude), angular_velocity → the strapdown attitude and collision detection, linear_acceleration →
+  the per-camera-window `dv_own` (the bearing-rate law's lead input) and the always-on own velocity
+  `own_vel_` (the observer's closing speed, the vertical loop's damping), both ∫(R(f−bias)−g)dt; the
+  accelerometer bias is the `imu_bias` parameter (offline calibration, `test/imu_bias_calibration.py`)
+- **Controller**: PN on the measured bearing rate while the observer has no output, the observer's
+  two channel commands once it has, FOV keep-in-frame guard, axial jerk limit, speed caps on the
+  scale-free range, ground-launch boost (the launch block's first six keys: `enable`, `thrust_g`, `release_accel`,
   `release_debounce`, `exit_speed`, `max_duration`; armed when the bridge's landed state is ON_GROUND
   at the mission trigger; the only boost since 2026-12-04). The craft sits on the launcher's latch
   (卡扣) in its mounted attitude and the boost's one job is to get it off: the whole attitude is held
@@ -54,18 +65,17 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
   above what the craft accelerates at), `launch.max_duration` the timeout (`launch_stalled()`, a
   "timed out" warning carrying the acceleration range while the craft was held). Tests:
   `test/controller_launch_release_test.cpp` (the release), `test/controller_launch_hold_test.cpp`
-  (the hold, the fallback exits), `test/controller_rail_exit_test.cpp` (bit identity of an airborne
-  engagement and of the boost without an accelerometer reading against the tables recorded from
-  commit 948629b, and of the observer stack against its table re-recorded on 2026-12-21 (the
-  width-free stack, the azimuth clamp's order), plus the ground-launch-only guidance branches).
+  (the hold, the fallback exits), `test/controller_rail_exit_test.cpp` (bit identity of the observer
+  stack against its table re-recorded on 2026-12-21 - the width-free stack, the azimuth clamp's
+  order - plus the from-rest law tests).
 - **From-rest settings** - for a mission that began from rest: on the launcher, which the
   node decides at the trigger from the landed state, or hovering, which is declared with
   `controller.standing_start` (an RC takeoff and hover handover; the node carries no velocity before
-  the trigger, so it cannot see rest for itself - off wherever missions start in the air moving, and
-  it does nothing without the leso backend). A ground launch takes precedence over it, and it never
-  arms the boost (`begin_standing_start` latches the gate only): with it an airborne trigger logs
+  the trigger, so it cannot see rest for itself - off wherever missions start in the air moving).
+  A ground launch takes precedence over it, and it never arms the boost
+  (`begin_standing_start` latches the gate only): with it an airborne trigger logs
   `Standing start (triggered in the air ...)`. The three settings:
-  `controller.ground_launch_pn` (the legacy lateral law during the observer's launch quarantine at
+  `controller.ground_launch_pn` (the bearing-rate law during the observer's launch quarantine at
   the observer's navigation constant and the craft's own closing speed) and
   `leso.ground_launch_att_floor_az` / `leso.ground_launch_atten_floor_az` (the observer's azimuth
   channel without the 15 % authority start and the 0.4 close floor; handed over with
@@ -83,8 +93,8 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
   about its first second, nose down 20-25 deg to accelerate: check the ground clearance at the
   handover altitude before the first real one. The profile's `controller.standing_start` is false:
   a real hover handover must pass it true (the simulator's mission script writes it).
-  Tests: `test/controller_rail_exit_test.cpp` section 6, `test_standing_start`,
-  `test/controller_standing_start_climb_test.cpp`, `test_standing_start_climb_margin`.
+  Tests: `test/controller_rail_exit_test.cpp` (the from-rest laws),
+  `test/controller_standing_start_climb_test.cpp`.
 - **A ground launch's quarantine settings** (2026-12-18, SIMULATOR EVIDENCE ONLY): five `launch.*`
   parameters - the profile's `launch:` block, after the boost's six keys, and declared next to those
   in the node - for a mission that began on a launcher or in a hand while the observer is held in
@@ -102,110 +112,103 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
   camera axis from the gimbal pose), within this budget - the error law keeps `controller.max_yaw_rate`.
   They act under `controller.ground_launch_pn`, for a ground launch only: a standing start keeps
   the laws its hover handover has flown on, and nothing of them lasts past the quarantine.
-  Tests: `test/controller_launch_quarantine_test.cpp`, `test_launch_quarantine_settings`;
+  Tests: `test/controller_launch_quarantine_test.cpp`;
   `[LESO-CFG] ... lnClimb=<margin>/<accel> lnLat=.. lnTau=.. lnYaw=..` says what flew. The three
   pointing settings last only while the observer is held; the climb bound is latched like the
   standing start's (a later dropout of the elevation law runs the cascade bounded). The heading's
   compensation is the azimuth rate of the camera the pitch joint actually holds (it keeps the
   camera's world elevation), not of a body-fixed axis.
-- **Observability dither close-gates** (3 conditions, ALL must hold to dither): estimated range >
-  `controller.dither_min_range`; bbox < `controller.dither_max_bbox` px (direct observable,
-  immune to the (W, range) scale error that blinds the range gate — a large bbox = good size-SNR /
-  close target where the dither only disturbs terminal precision; 0.5 s stale-hold across dropout
-  frames); and no fresh radar track inside `controller.dither_radar_range` (works post-lock — the
-  radar cache keeps updating even after fusion disengages). 0 disables either extra gate.
+- **Vision gate** (`vision_initialized_`): set on the first frame with a usable box (which also
+  sets `had_terminal_attempt_`) or on the first radar fix; before it nothing of a frame reaches the
+  guidance cache or the observer, from it every frame does (radar on: every radar-validated one
+  until the vision lock). Locks: `vision_mtx_` guards the gate, the
+  radar track and the handover state and - taken inside it, never the other way round - the observer
+  stack on the bbox path (`leso_mtx_`); `leso_mtx_` alone in the control timer; `odom_mtx_` the
+  IMU/strapdown state; `control_cache_mtx_` the guidance cache the measurement callbacks write and
+  the timer reads.
 - **Control output**: `quadrotor_msgs::ControlCommand` — `collective_thrust` + body rates `[omega_x, omega_y, omega_z]`
 - **Thread safety**: `std::mutex`
 - **Topics** (all names overridable via `topics.*` params): imu=`/mavros/imu/data`, bbox=`/fpv/target_bbox`,
   gimbal=`/fpv/gimbal` (every box is de-rotated with this stream at the box's stamp: no tracker
   publishes a camera pose with its boxes), attitude_increment=`/fpv/attitude_increment`
-  (simulator only, see Pitfalls), mission_launch=`/fpv/tracker_trigger`, mission=`/fpv/mission_start`,
+  (simulator only, see Pitfalls), extended_state=`/mavros/extended_state` (the bridge's landed state,
+  read at mission start), mission_launch=`/fpv/tracker_trigger`, mission=`/fpv/mission_start`,
   control=`/fpv/control_command`, mission_state=`/fpv/mission_state`
 
 ### Radar relay mid-course guidance
 
-Optional second measurement source, off by default (`radar.enable`). Carries the interceptor to the
-target before the target is inside the camera FOV, then hands over to vision.
+Optional second measurement source, off by default (`radar.enable`; off in every profile). Carries
+the interceptor to the target before the target is inside the camera FOV, then hands over to vision.
+Since 2026-12-28 reduced to what needs no estimator: the relay gives a bearing, a rate and a
+velocity trim, never a range (the guidance's range is the observer's scale-free one). Never flown
+with this guidance — ROS harness only.
 
 - **Input**: two `nav_msgs/Odometry` at ~10 Hz — `/fpv/radar/target` and `/fpv/radar/interceptor`,
   world ENU, `twist.linear` in the SAME world frame (radar measures ground velocity, not body).
   `header.stamp` is the **measurement epoch**, not the publish time — that is how the node recovers
   the 50-100 ms link latency.
-- **Pairing**: samples matched by stamp within `radar.pair_window`; `t_meas = min(stamps)` plus a
-  last-fused guard makes a dropped leg skip rather than fuse a mismatched pair.
-- **Fusion**: relative measurement `z = [r, v_rel] = [p_t - p_i, v_t - v_i]`, extrapolated over the
-  lag, applied as a LINEAR update (`H = [I6|0]`, `update_posvel`) — valid outside the FOV where the
-  pixel model is not. Seeds the filter when it is not yet initialized.
-- **Single time base**: `advance_time()` gives every source (bbox / bbox-dropout coast / radar) a
-  predict dt of "time since the previous estimator step", so 30 Hz vision and 10 Hz radar never
-  double-propagate. The IMU `dv_own` accumulator is drained by whichever source ran.
-- **Mid-course guidance**: radar fills the control cache with `bbox_size = 0` (terminal brake stays
-  disarmed) and an ANALYTIC LOS rate `(r x v)_z / |r_xy|^2` — differencing a 10 Hz metre-noisy
-  bearing would inject ~0.3 rad/s into the PN lateral command.
-- **Every bbox is gated on radar consistency** (`radar.bbox_gate`), not just the handover decision.
-  A detection whose LOS is more than `radar.handover_max_bearing_err` off the radar track — or,
-  once the width is locked, whose implied range `focal*W/s` disagrees with the radar range by more
-  than `radar.bbox_range_ratio` — is treated as "no detection" and never reaches the filter. One
-  fused phantom is enough to walk the monocular width off (observed `w_est` 1.50 -> 0.66 in AirSim
-  while the estimate slewed tens of metres).
-- **Width handover**: while the target is in frame AND the radar track is still valid,
-  `W = bbox_size * r_radar / focal`, median over `radar.handover_frames` VALIDATED frames, then
-  **locked** (`lock_width`). Confidence anchor for the monocular terminal range `r = focal*W/s`.
-  The anchor is the RAW delay-compensated radar pair range, NOT the estimator blend — pre-lock the
-  blend is radar-fused with the scale-degenerate camera size channel and can sit far off along the
-  W/r hyperbola (observed blend 19.7 m vs radar ~56 m → W locked 0.58 m for a 1.5 m target); the
-  median/MAD window absorbs the raw range's per-sample noise.
-- **Post-lock width re-anchor** (`radar.width_reanchor_*`, safety net): with W inflated by k the
-  monocular range is inflated by k, blinding every r_est-keyed close-range gate (dither min-range,
-  width freeze, size gate, coast, fly-through) — the "thinks it's far, actually close, dither stays
-  armed" miss. After the visual lock the radar fusion stays disengaged but the radar cache keeps
-  updating, so `r_vis = focal*W_locked/bbox` is continuously ratio-checked against `r_radar`; a
-  sustained median disagreement (≥ `width_reanchor_min_frames` frames over `width_reanchor_window`,
-  ratio outside `1/width_reanchor_ratio..width_reanchor_ratio`, radar range within
-  `[min,max]_range`) re-locks W at `W/ratio` and rescales every IMM filter's position state and
-  covariance by `1/ratio` (plus the `min_range_seen_/min_vision_range_/last_good_range_` trackers,
-  so the correction cannot false-fire the fly-through capture). Bounded by a cooldown and
-  `width_reanchor_max` corrections per mission. Logs `[W-REANCHOR]`.
-- **Visual lock needs a stable run AND a fixed width**: `radar.handover_frames` consecutive
-  validated frames, at least `radar.lock_min_duration` of elapsed time, and the width already
-  fixed from the radar (unless no radar track ever arrived). Locking before the width is fixed
-  runs the terminal range on the configured guess and nothing pins W afterwards — it drifts with
-  every update (observed `w_est` 1.9 -> 2.3 in AirSim).
-- **Terminal vision guidance is exclusive.** Once vision is locked AND delivering, the radar stops
-  contributing entirely: its metre-level noise can only degrade a
-  converged monocular solution, and its range knowledge is already baked into the locked width. It
-  re-engages as soon as vision stops delivering for `radar.vision_lost_timeout` — i.e. when the pass failed.
-- **States**: `INITIALIZING -> BLIND_FLIGHT` on radar acquisition, `-> TRACKING` on visual lock.
-  Vision gone > `radar.vision_lost_timeout` hands guidance ownership back to radar.
-- **Frame cross-check**: with the target in frame, the camera LOS azimuth and the radar LOS azimuth
-  must agree. The `[FRAME]` log line reports the difference; a STEADY nonzero value is the
-  radar/IMU world-frame yaw mismatch — dial it out with `radar.yaw_offset_deg`. A frame that
-  disagrees by more than `radar.handover_max_bearing_err` rejects the detection for both the width
-  fix and the visual lock.
+- **Pairing** (`process_radar`): samples matched by stamp within `radar.pair_window`; `t_meas =
+  min(stamps)`, and a pair whose epoch was already consumed is dropped, so a dropped leg skips
+  rather than fuses a mismatched pair.
+- **The relative pair**: `r = p_t - p_i`, `v_rel = v_t - v_i`, rotated from the radar world frame by
+  `radar.yaw_offset_deg` and by the online yaw correction (below); `r` is extrapolated over the lag
+  (`now - t_meas`, capped at `radar.max_delay_comp`) along `v_rel`. The IMU `dv_own` accumulator is
+  drained at the pair's epoch as it is at a box's. A fix opens the vision gate as a box does.
 - **Ownship velocity trim**: the radar's interceptor track corrects the IMU strapdown `own_vel_`,
   which otherwise integrates unbounded from the MISSION trigger (a long wait for GUIDED is enough
   to poison it). `radar.own_vel_tc` must stay LONG (~5 s): `own_vel_` also damps the vertical loop,
   and blending in a 10 Hz lag-delayed velocity at a short time constant makes that loop oscillate.
+- **Mid-course cache** (`fill_cache_from_radar`, while vision delivers nothing): the sight line of
+  the pair with an ANALYTIC LOS rate `(r x v)_z / |r_xy|^2` from the measured relative velocity —
+  differencing a 10 Hz metre-noisy bearing would inject noise straight into the lateral command —
+  and `bbox_size = 0` (terminal brake stays disarmed). The guidance reads it through the control
+  timer's guidance-state block like a box's sight line; no scale-free range is in hand until vision
+  forms one. Logs `Radar handover start` and `[RADAR] meas=...`.
+- **Bearing gate before the lock** (`bbox_matches_radar`, `radar.bbox_gate`): every box is checked
+  against the radar bearing until the vision lock. A detection whose LOS is more than
+  `radar.handover_max_bearing_err` off the radar track — widened by `radar.motion_gate_factor x
+  v_perp x max_delay_comp / r` for a crossing target — is "no detection" (`[BBOX-REJECT]`) and never
+  reaches the observer: one phantom box fed to it is enough to swing the line of sight. After the
+  lock vision is terminal-authoritative (at close range the radar's metre-level noise makes the
+  camera-radar bearing disagree by 12-30 deg for the REAL target; gating then rejects good boxes).
+- **Frame cross-check and online yaw correction**: the camera-minus-radar azimuth difference of every
+  validated frame is logged (`[FRAME] cam-radar az diff=... (motion-corrected ..., yaw_ema ...)`),
+  its motion term (target transverse velocity x delay / range) removed, and smoothed
+  (`bearing_err_ema_`). `process_radar` rotates the track by that EMA (sanity cap 0.5 rad), so the
+  radar/IMU world-frame yaw mismatch that `radar.yaw_offset_deg` is for is dialled out online; a
+  steady nonzero value in the log is what that parameter would carry by hand.
+- **Visual lock** (`update_vision_handover`): `radar.handover_frames` consecutive validated frames
+  spanning at least `radar.lock_min_duration` lock the guidance on vision (`[HANDOVER] Visual
+  lock`, `-> TRACKING`) and set `had_terminal_attempt_` (it arms the capture and the re-intercept).
+  Vision gone > `radar.vision_lost_timeout` hands guidance ownership back to radar.
+- **Re-intercept** (`radar.reintercept_enable`, off): on a terminal vision-loss MISS (a real terminal
+  phase, vision gone past `vision_lost_timeout`, closest approach > `radar.reintercept_kill_range`)
+  the radar relay is re-engaged for another pass once the radar shows the target beyond
+  `radar.reintercept_min_range`, at most `radar.reintercept_max` times (`[REINTERCEPT]`).
+  Since the relay was reduced to what needs no estimator (2026-12-28) this no longer completes:
+  on the ROS harness `radar_reintercept` hits 0/3 (the node before the reduction: 3/3) and
+  `radar_only` 0/3 (was 1/3); the parameter is kept for now (keep, disable or delete is an open
+  decision - `doc/leso_dev_plan.md`, P15 section 4).
 - **States**: `INITIALIZING -> BLIND_FLIGHT` on radar acquisition, `-> TRACKING` on visual lock.
   Vision gone > `radar.vision_lost_timeout` reverts to radar.
 - **Producer**: `airsim_tracker/radar_relay_node.py` (see that package). It also publishes
   `/fpv/radar_state` (`std_msgs/Int8`, same encoding as `/fpv/tracker_state`) which `apm_bridge`
   uses to allow the MISSION trigger on a radar lock alone.
 
-### LESO guidance backend (optional, `guidance.backend: leso`)
+### The guidance
 
-Alternative to the PN/IBVS controller above. **Width-free since 2026-12-21**: the backend
-reads neither `estimation.w_guess` nor the IMM-UKF state it scales nor any pixel threshold -
-its commands are the same for any width prior and for a target of any width; the box size in
-pixels enters the guidance only as growth: the log-slope that is the optical expansion, and a 1 s growth ratio in
-the fly-through capture (the IMM-UKF keeps running
-for its log lines and the imm_ukf backend). Design record and verification:
-`doc/leso.md` for the requirements, the principles and the scheme; `doc/leso_dev_plan.md` for
-the implementation (section 0 is the current state; "P6" ... "P11" the dated record).
+`src/leso_guidance.h` (observer stack) + `src/advanced_hybrid_controller.h` (controller).
+**Width-free**: the guidance reads no target width, no estimator state and no pixel threshold -
+its commands are the same for a target of any width; the box size in pixels enters only as growth:
+the slope that is the optical expansion, and a 1 s growth ratio in the fly-through capture.
+Design record and verification: `doc/leso.md` for the requirements, the principles and the scheme;
+`doc/leso_dev_plan.md` for the implementation (section 0 is the current state; "P6" ... "P15" the
+dated record).
 
-- `src/leso_guidance.h`: `MultiRateLESO3` (3rd-order LESO per LOS angle), `EtaFilter`
-  (optical expansion = 1/t_go, W-free), `EtaSlopeEstimator` (the expansion the backend
-  flies), `LesoStack` (laws + guards + the scale-free range).
+- `src/leso_guidance.h`: `MultiRateLESO3` (3rd-order LESO per LOS angle), `EtaSlopeEstimator`
+  (the optical expansion = 1/t_go as a causal local slope of ln box size), `LesoStack` (laws +
+  guards + the scale-free range). The size-Kalman expansion filter that preceded the slope estimator
+  (`leso::EtaFilter`, `leso.eta_estimator = kalman`) was removed on 2026-12-28.
 - **The scale-free range** `R_sf = Vc_own / eta` (`LesoStack::updateRange`): the ownship
   closing speed (IMU strapdown own velocity on the sight line) over the optical expansion
   (the box-size slope fit) - own closing speed x time-to-go, no target knowledge. Formed
@@ -220,42 +223,49 @@ the implementation (section 0 is the current state; "P6" ... "P11" the dated rec
   carried on at the ownship closing speed while the fit is stale.
 - **The observer's input scale** `b0 = clamp(1 / R_sf, 0.005, 2)`, 0 while no range is in hand:
   `LesoStack::step(t, dt, a_world, v_des,
-  vc_own)` takes no width (`leso.b0_source` is gone).
+  vc_own)` takes no width.
 - **Measurement**: the measured sight line (pixel + matched camera pose), `leso.aim_drop_m`
   below the box centre at the scale-free range. ENU basis, `lam_az = atan2(y,x)`,
   `lam_el = +asin(z)` — the 2026-11 proposal's NED basis (now leso.md's appendix A.1) mirrors the
   elevation channel if copied verbatim.
-  (`leso.use_estimator_los`, which fed the IMM-UKF's bearing instead, is gone: over 285
-  recorded flights the two differed by 0.5 mrad (median), and inside 10 m the filtered one
+  (`leso.use_estimator_los`, which until 2026-12-21 fed the IMM-UKF's bearing instead, is gone: over
+  285 recorded flights the two differed by 0.5 mrad (median), and inside 10 m the filtered one
   moved with the width prior - 15-80 mrad for one a quarter of the target's width.)
 - **The guidance's relative vector** (the control timer's `[guidance-state:begin] ...
-  [guidance-state:end]` block): direction = the observer's own state once it is active,
-  before that the measured sight line carried at its measured rates; magnitude = `R_sf`, or
-  `leso::kRangeUnknown` while none is formed. It is what the controller and the node's
-  capture / dropout decisions read; the estimator's state reaches the log lines and the
-  debug array only (`test_the_guidance_state_block_is_the_leso_backend_s_only_source` in `test/leso_params_consistency_test.py`).
-- **The node's fly-through capture on the leso backend** (`control_timer_callback`, since 2026-12-21
+  [guidance-state:end]` block, its only source): direction = the observer's own state once it is
+  active, before that the measured sight line carried over the box latency at its measured rates;
+  magnitude = `R_sf`, or `leso::kRangeUnknown` while none is formed. It is what the controller and
+  the node's capture / dropout decisions read.
+- **Two lateral laws, one of them transitional**: the observer's azimuth channel once it is active
+  (`a = N*Vc_own*lamdot`, ownship closing speed — no vision scale); before that - the ticks before
+  its first frame, a from-rest mission's launch quarantine - the bearing-rate law
+  (`AdvancedHybridController::compute_control`, the observer's `else`): PN at `kQuarantineN` (2.0) on
+  `min(v_des, v_pn_ref)`, or for a mission that began from rest under `controller.ground_launch_pn`
+  at the observer's navigation constant (`LesoInput::pn_n` = `leso.N`) on `min(v_des, max(v_pn_ref,
+  own closing speed))`, with an optional target-acceleration lead (`controller.K_apn`) that acts
+  only when `controller.K_apn_max_range` is 0: no scale-free range is in hand while this law runs
+  (the range is formed inside the observer's step), so the gate never opens otherwise. No dither, no
+  pixel gate, no close-range lateral decay. `a_az` is applied on the basis of the relative vector
+  the controller is handed (`e_perp_xy`): lateral and heading must share one basis. Vertical law =
+  elevation PN (`leso.vertical_pn`), else the cascaded altitude track.
+- **The node's fly-through capture** (`control_timer_callback`, since 2026-12-21
   afternoon): `range_reopened` (range bottomed below 15 m, then 8 m beyond it) arms only once the
   box has grown by `kTerminalBoxGrowth` (1.8) over the last second (`terminal_vision_range_grown`,
   `src/guidance_limits.h`: a ratio of the target's own box, no width) and the scale-free range is in
-  hand, and on this backend the reopen must last `kReopenHoldS` (0.4 s, `reopen_persisted`). Why:
+  hand, and the reopen must last `kReopenHoldS` (0.4 s, `reopen_persisted`). Why:
   the scale-free range alone cannot be trusted with it - a tracker box that steps spikes the
   expansion and drops the range below 15 m 30 m from the target (capture 1.2 s early, 9 m short),
   and near a pass the range jumps up for a few tenths of a second when the expansion stumbles
   (captures 0.33-0.40 s early, 3.7-8 m short). Measured on recorded passes: box ratio 1.98 and more
-  at 15 m, 1.54 at the false dip. The imm_ukf backend keeps the 80 px anchor. A plausibility gate on
-  the range itself (new quotient against the smoother's) was tried and reverted: it locks onto the
-  garbage first fits (`~/workspace/intercept_miss_20261221/analysis/gate/`).
+  at 15 m, 1.54 at the false dip. A plausibility gate on the range itself (new quotient against the
+  smoother's) was tried and reverted: it locks onto the garbage first fits
+  (`~/workspace/intercept_miss_20261221/analysis/gate/`).
 - Observer: predict in the control timer (`control.rate`, 100 Hz in the profile) + pole-matched
   ONE-SHOT correction **at the measurement
   epoch**, then re-propagation to now with the stored ownship-accel inputs (state history
   ring). The bbox lands ~87 ms after exposure (50 ms in the ROS harness); taking the
   innovation against a retrodicted state but correcting the current one made the observer
   unstable (x2 error 0.7 rad/s for a true 0.03). `test_delayed_measurement` guards it.
-- Lateral law `a = N*Vc_own*lamdot` (ownship closing speed — no vision scale); vertical law
-  = elevation PN (`leso.vertical_pn`). `a_az` is applied on the basis of the relative vector
-  the controller is handed (`e_perp_xy`, the observer's bearing on this backend): lateral and
-  heading must share one basis.
 - **The azimuth clamp** (`LesoStack::channelCmd`, since the afternoon of 2026-12-21): `leso.a_lat_max`
   bounds the command as the channel gives it out - the kinematic factor cos(el) sits inside the
   clamp, the attenuations (`att`) outside: the ceiling is a_lat_max x att at any elevation of the
@@ -265,7 +275,8 @@ the implementation (section 0 is the current state; "P6" ... "P11" the dated rec
   of three in the standard set (`doc/leso_dev_plan.md` "P9"). In the standard scenarios the azimuth
   demand stays under 18 until the last 1.5 s, and they flew 18/18 with the change.
 - Injection into `AdvancedHybridController::compute_control` through `LesoInput` (before the
-  `v_own_world` and `f_axis_up` arguments; default-constructed = legacy path untouched).
+  `v_own_world` and `f_axis_up` arguments; default-constructed = observer inactive and no range: the
+  bearing-rate law and the cascaded altitude track run; there is no backend flag).
 - **Steep-shot climb floor** (`controller.vertical_floor_el_deg`, 55 in the profile, 0 = off, since
   2026-12-21 evening): while the target is above and the sight line is at least this steep, the
   elevation channel may not command a descent (a_el floored at 0, before the el_along_los rate
@@ -327,84 +338,88 @@ the implementation (section 0 is the current state; "P6" ... "P11" the dated rec
 - Node plumbing: `leso.*` parameters -> `leso::LesoParams` -> `leso_.setParams(p)`, which
   MUST run after every `p.*` assignment. **`declare_parameter` defaults override the struct
   defaults** whenever a profile omits a key — keep them equal
-  (`test/leso_params_consistency_test.py`, static; the one group declared at the profile's values
-  rather than a struct's is the boost's six `launch.*` keys - the same test pins it, and that the
-  launch block's five quarantine keys (2026-12-18) are declared like the controller's, 0 = the law
-  as before, and that the ground-launch gate reaches the observer only through
-  `LesoStack::reset`'s second argument, taken from the landed state before that reset).
-  `[LESO-CFG]` in the node log is the effective configuration (since 2026-12-21:
-  `Rwin=` the range smoother's window, `launchV=` the quarantine speed ceiling, `termR=` the
-  terminal floor's range gate, `imgSlope=` the image cap's slope; no width is printed);
+  (`test/leso_params_consistency_test.py`, static: the declared defaults, every declared parameter
+  read, every profile key declared, the launch block, the harness profile, the mission script's
+  writes, the single-backend node's invariants, the debug array layout; the one group declared at
+  the profile's values rather than a struct's is the boost's six `launch.*` keys, the launch block's
+  five quarantine keys (2026-12-18) are declared like the controller's, 0 = the law as before, and
+  the ground-launch gate reaches the observer only through `LesoStack::reset`'s second argument,
+  taken from the landed state before that reset).
+  `[LESO-CFG]` in the node log is the effective configuration (`Rwin=` the range smoother's window,
+  `imgFloor=` the image cap's floor, `launchV=` the quarantine speed ceiling, `termR=` the
+  terminal floor's range gate, `imgSlope=` the image cap's slope; it ends `... axLos=<0/1>
+  axFrac=<x.xx> drg=<x.xxxx>`, the startup test pins that tail; no width is printed);
   The diagnostics array (`leso.debug_topic`: `/fpv/leso/debug` in the simulator; empty in this
   profile, so the vehicle publishes none) carries 90 values per control tick; where it is published,
   the node logs an ERROR (at most once per 5 s) when it is not `kLesoDebugValues` long: read the
   simulator's first flight of a build for "LESO debug array has".
-- **The controller on the leso backend** (`LesoInput::backend`, `range_valid`,
+- **The controller's range-keyed laws** (`LesoInput::range_valid`,
   `test/controller_scale_free_test.cpp`): every range gate reads the
-  scale-free range - turn-radius cap, terminal tilt relax, arrival envelope, the quarantine
-  law's APN and decay - and no pixel threshold gates anything: the terminal speed floor's
-  gate is `controller.terminal_speed_range` (44 m) in place of 40 px; the image speed cap is
-  `controller.visual_speed_slope x R_sf` (the pixel gain is not derived); the dither and the
-  target-axial feed-forward (both of the IMM-UKF's scale) are off. While no range is in hand
-  - the observer's launch quarantine, or none measured since - the speed demand is capped at
-  `controller.quarantine_speed_ceiling` (20 m/s) and the caps wait; the axial law's speed
-  floor is `controller.axial_speed_floor_frac` (0.9 in the profile; 0 = the law's scene-adaptive
-  0.88 / 0.82 / 0.8).
-- **Accuracy, and what it costs** (flights and recordings of 2026-12-21; `doc/leso_dev_plan.md`
-  "P8"): `R_sf / R` is `(Vc_own / Vc_true) / (eta / eta_true)`. Median by true range on the
-  acceptance and fast geometries: 0.75-0.92 at 80-35 m, 1.05-1.09 at 25-8 m, and 1.5 at
-  35-25 m, where the expansion dips to 0.65-0.9 of the truth for half a second (the baseline's
-  expansion does the same; it only schedules gains there). The hover handover reads 0.76-0.91
-  throughout (`Vc_own / Vc_true` 0.74-0.83: the target closes), the user geometry 1.9 at
-  25-15 m (its closing speed sits near the 6 m/s measurement floor). p10-p90 about +-25 % around
-  those. The range-keyed gates therefore fire 4-6 m from where the width-based range put them.
-  Wider smoother windows do not remove the dip (`analysis/sf_window.py` in the evidence
-  directory). `R_sf` serves soft laws and gates with margin only - nothing divides by it or
-  uses it inside 5 m. Flown result: the six-scenario batch 18/18 hits, 18/18 returns, all six
-  passed (baseline 17/18), flown with the yaml's own 0.8 m prior. Interleaved against the baseline
-  (prior 1.3 m) both arms hit on every one of 24 pairs; the pre-strike miss median is 4 cm wider
-  on the acceptance geometry (7/7 pairs), within noise on fast, handheld and hover, 9 cm and
-  19 cm narrower on latch and user. With a wrong prior the baseline degrades (acceptance: 0.17 m
-  at the right prior, 0.41 m at 0.54x, 1.05 m and a miss at 0.35x, 0.32 m at 2.2x; user: 3
-  misses in 4 flights) while the width-free node, fed the same priors, hit every flight.
+  scale-free range - turn-radius cap, terminal tilt relax, arrival envelope - and no pixel
+  threshold gates anything: the terminal speed floor's gate is `controller.terminal_speed_range`
+  (44 m in the profile) in place of a pixel threshold; the image speed cap is
+  `max(controller.visual_speed_floor, controller.visual_speed_slope x R_sf)` while the range is
+  known. While no range is in hand - the observer's launch quarantine, or none measured since -
+  the speed demand is capped at `controller.quarantine_speed_ceiling` (20 m/s) and the caps wait;
+  the axial law's speed floor is `controller.axial_speed_floor_frac` (0.9 in the profile; 0 = the
+  law's scene-adaptive 0.88 / 0.82 / 0.8).
+- **Accuracy, and what it costs** (flights and recordings of 2026-12-21, on this observer stack;
+  `doc/leso_dev_plan.md` "P8"): `R_sf / R` is `(Vc_own / Vc_true) / (eta / eta_true)`. Median by
+  true range on the acceptance and fast geometries: 0.75-0.92 at 80-35 m, 1.05-1.09 at 25-8 m,
+  and 1.5 at 35-25 m, where the expansion dips to 0.65-0.9 of the truth for half a second (the
+  width-based estimator this stack replaced did the same; it only scheduled gains there). The
+  hover handover reads 0.76-0.91 throughout (`Vc_own / Vc_true` 0.74-0.83: the target closes), the
+  user geometry 1.9 at 25-15 m (its closing speed sits near the 6 m/s measurement floor). p10-p90
+  about +-25 % around those. The range-keyed gates therefore fire 4-6 m from where the width-based
+  range put them. Wider smoother windows did not remove the dip (`analysis/sf_window.py` in the
+  evidence directory). `R_sf` serves soft laws and gates with margin only - nothing divides by it
+  or uses it inside 5 m. Measured when the stack took over from the width-based backend (P8,
+  2026-12-21; the batches of the changes since are in `doc/leso_dev_plan.md`, P9-P15): the
+  six-scenario batch 18/18 hits, 18/18 returns, all six passed (that backend 17/18), flown with the
+  yaml's own 0.8 m prior. Interleaved against it (prior 1.3 m) both arms hit on every one of 24
+  pairs; the pre-strike miss median was 4 cm wider on the acceptance geometry (7/7 pairs), within
+  noise on fast, handheld and hover, 9 cm and 19 cm narrower on latch and user. With a wrong prior
+  the width-based backend degraded (acceptance: 0.17 m at the right prior, 0.41 m at 0.54x, 1.05 m
+  and a miss at 0.35x, 0.32 m at 2.2x; user: 3 misses in 4 flights) while the width-free node, fed
+  the same priors, hit every flight.
 - **Limits**: a mission triggered in the air while moving has an unknown initial velocity
   (the strapdown own velocity starts at zero at the trigger): `R_sf` forms only once the
   closing speed passes 6 m/s and is then off by the initial velocity's component along the
-  sight line (the lateral law has the same blind spot). The bench profile
-  (`config/bench_rig_params.yaml`) carries no `guidance.backend` and no `leso.*`: as written it starts
-  the `imm_ukf` backend, and with `guidance.backend=leso` it runs this same width-free code, every
-  `leso.*` key and every other key it does not carry at the node's declared defaults.
-- `config/relative_imm_ukf_params.yaml` is the REAL machine's profile since 2026-12-07:
-  `leso.*` and the keys marked `[LESO profile]` are the control parameters the AirSim mission
+  sight line (the bearing-rate law has the same blind spot). The bench profile
+  (`config/bench_rig_params.yaml`) carries no `leso.*` block: every key it does not carry - the
+  whole observer block, the from-rest settings, the image cap, the quarantine ceiling, the bank
+  taper - runs at the node's declared defaults (wo 15, N 5.5, a_lat_max 12, `quarantine_s` 0, bank
+  taper 20/45, image cap and quarantine ceiling off, `controller.ground_launch_pn` on), not the
+  main profile's values; its header lists them.
+- `config/interceptor_params.yaml` is the REAL machine's profile since 2026-12-07:
+  `leso.*` and the controller keys in it are the control parameters the AirSim mission
   flies. Since 2026-12-14 (user decision) the mission script does not tune the nodes: this file
   is the only source of the interceptor's tuning and `apm_bridge/parameters/sitl_parameters.yaml`
-  of the bridge's (gimbal mount, travel, AIM, MISSION window, tracking loop), and
-  `test_profile_matches_airsim_mission` in `test/leso_params_consistency_test.py` checks, whenever
-  `betaflight/` sits next to the workspace, that `apply_interceptor_profile` writes nothing but
-  the simulator's values. (Until then it rewrote the leso block, the gimbal window, the
-  heading-rate limit and more from its own code - and wrote a tracking loop of the bridge's too,
-  140 deg/s with no feedforward against the vehicle's 600 and 1.0, which is how the simulator
-  stayed healthy while the vehicle could not track below its AIM line.) Not the same on the two
-  sides, by design: `camera.*` and `imu_bias` (the vehicle's: real camera intrinsics, calibrated
-  accelerometer bias) and what scales with the mission or the target - `controller.v_des`,
-  `estimation.w_guess` (the IMM-UKF's width prior: imm_ukf and radar flights - the leso
-  backend reads no width), `leso.aim_drop_m` (where the hit point sits below the box). A
-  simulator must not inherit those: the AirSim mission writes the simulator camera
-  (`--img-w/--img-h/--hfov`), `[0, 0, 0]`, `--guidance-speed` and its own values of those
-  keys (the balloon's; the width prior for imm_ukf flights alone) into the profile it
-  generates, plus `leso.debug_topic` on the leso backend and `controller.standing_start` for a scripted
-  hover handover - and nothing else,
-  `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`, and the
-  ROS harness runs on a frozen copy of the former profile, `config/harness_params.yaml`
+  of the bridge's (gimbal mount, travel, AIM, MISSION window, tracking loop), and the static test
+  checks, whenever `betaflight/` sits next to the workspace, that the mission script's
+  `apply_interceptor_profile` writes nothing but the simulator's values. (Until then it rewrote
+  the leso block, the gimbal window, the heading-rate limit and more from its own code - and wrote
+  a tracking loop of the bridge's too, 140 deg/s with no feedforward against the vehicle's 600 and
+  1.0, which is how the simulator stayed healthy while the vehicle could not track below its AIM
+  line.) Not the same on the two sides, by design: `camera.*` and `imu_bias` (the vehicle's: real
+  camera intrinsics, calibrated accelerometer bias) and what scales with the mission or the
+  target - `controller.v_des`, `leso.aim_drop_m` (where the hit point sits below the box). A
+  simulator must not inherit those: the AirSim mission (`betaflight/src/test/sitl/airsim_intercept_mission.py`)
+  reads the profile under `interceptor_node`, launches `launch_interceptor.py`, waits for
+  `Interceptor node ready`, and writes nine keys into the profile it generates - `imu_bias` `[0, 0, 0]`,
+  the simulator camera (`camera.width_px`, `camera.height_px`, `camera.fov_deg` from
+  `--img-w/--img-h/--hfov`), `controller.v_des` (`--guidance-speed`),
+  `controller.axis_drag_coeff` (the simulator plant's), `leso.debug_topic`, `leso.aim_drop_m`
+  (the balloon's) and `controller.standing_start` for a scripted hover handover - and nothing else;
+  `launch_interceptor.py` zeroes `imu_bias` for `use_simulation:=true`, and the ROS harness runs
+  on a frozen copy of the 2026-12-07 profile, `config/harness_params.yaml`
   (`run_scenario.sh`, `run_one.sh`, `sweep_fov.py`; the simulator's image model reads it through
-  `--node-params`). What scales with the CAMERA is written camera-independent and derived by
-  the node: `controller.visual_speed_slope` is the image cap per metre of range ((m/s)/m),
-  multiplied by the resolved focal length and `estimation.w_guess` on the imm_ukf backend
-  (`image_speed_gain_px` in `guidance_limits.h`; the node logs the gain it derived) and by
-  the scale-free range directly on the leso backend;
-  `controller.visual_speed_gain` is the per-pixel form, used only while the slope is 0 and never on
-  the leso backend (the node warns and zeroes it there).
+  `--node-params`; alone of the three it still carries `physics.drag_coeff`, which only the
+  harness's plant reads - the node does not declare it). What scales with the CAMERA is written
+  camera-independent and derived by the node: `controller.visual_speed_slope` is the image cap per
+  metre of range ((m/s)/m), applied to the scale-free range directly.
   Per-run overrides: `betaflight/src/test/sitl/airsim_intercept_mission.py --param k=v`.
+  `airsim_scenario_batch.py` recognises the interceptor by its binary name, `interceptor_node`.
 
 ## Build
 
@@ -413,14 +428,14 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 ```
 
 - C++17, Release mode, `ament_cmake`
-- `interceptor_node_relative_imm_ukf` links: `m` only
+- `interceptor_node` links: `m` only
 - No codegen / no external solver dependencies beyond `Eigen3` (system package)
 
 ### Executable target
 
 | Target | Source | Launch |
 |--------|--------|--------|
-| `interceptor_node_relative_imm_ukf` | `src/interceptor_node_relative_imm_ukf.cpp` | `launch_relative_imm_ukf.py` |
+| `interceptor_node` | `src/interceptor_node.cpp` | `launch_interceptor.py` |
 
 ## Conventions
 
@@ -435,30 +450,36 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 
 | Path | Purpose |
 |------|---------|
-| `src/relative_imm_ukf.h` | IMM-UKF estimator stack: `UnscentedKalmanFilter10D`, `RobustIMMEstimator10D`, `RelativeIMMUKFEstimator` (header-only) |
-| `src/advanced_hybrid_controller.h` | `AdvancedHybridController` — PN/IBVS guidance + thrust allocation (header-only) |
-| `src/interceptor_node_relative_imm_ukf.h` | Node class declaration (members, nested cache/sample structs) |
-| `src/interceptor_node_relative_imm_ukf.cpp` | Node method definitions + `main()` |
+| `src/leso_guidance.h` | The observer stack: `MultiRateLESO3`, `EtaSlopeEstimator`, `LesoStack` (header-only) |
+| `src/advanced_hybrid_controller.h` | `AdvancedHybridController` — the guidance laws + thrust allocation (header-only) |
+| `src/interceptor_node.h` | Node class declaration (members, nested cache/sample structs) |
+| `src/interceptor_node.cpp` | Node method definitions + `main()` |
 | `src/utils.h` | MissionStateMachine, fixed-size Eigen aliases, `clamp` (header-only) |
-| `src/guidance_limits.h` | bounded axial speed / terminal speed floor / vision-range helpers (header-only) |
+| `src/guidance_limits.h` | `pixelToLosNav`, axial-speed / terminal speed floor / fly-through-anchor helpers (header-only) |
 | `src/imu_strapdown.h` | gyro attitude integration (header-only) |
 | `src/camera_pose_history.h` | timestamped camera orientation buffer (header-only) |
-| `config/relative_imm_ukf_params.yaml` | Runtime parameters - the REAL machine's profile (see "LESO guidance backend") |
+| `src/attitude_increment_inserter.h` | simulator attitude increments inserted at their own time (header-only) |
+| `config/interceptor_params.yaml` | Runtime parameters - the REAL machine's profile (see "The guidance") |
 | `config/harness_params.yaml` | The ROS harness's frozen profile (the values of 2026-12-07, before the real machine's went in) |
+| `config/bench_rig_params.yaml` | The bench rig's profile (a copy of the main profile as it was before 2026-12-07 + rig overrides; keys it does not carry run at the node's declared defaults) |
 | `prototype/ros2_sim_node.py` | ROS2 harness driving the real C++ node (incl. simulated radar relay) |
-| `prototype/sim_test_relative_imm_ukf.py` | Pure-Python mirror of the C++ estimator + controller |
+| `prototype/sim_test_leso.py`, `prototype/leso_core.py` | The 2026-11 pure-Python design of the observer, closed loop (not a mirror of the C++ stack) |
 | `prototype/run_scenario.sh` | One-shot scenario runner: launches the node, drives it, prints the summary |
+| `test/guidance_chain_test.cpp`, `test/guidance_chain_golden.h` | Bit identity of the observer stack and the controller on five synthetic engagements in closed loop, through a restatement of the node's leso glue (what the restatement leaves out is listed in the test's header), against tables recorded from commit 2f012bd |
 
 ## Pitfalls
 
 - `use_simulation` defaults `False` in the launch — verify before sim runs
-- Radar relay is OFF unless `radar.enable` / `launch_relative_imm_ukf.py use_radar:=True`
-- The width handover is only as good as the focal length (`cam_fx_`, from `camera.intrinsics`, else from
-  `camera.width_px` and `camera.fov_deg`). The launch defaults carry the REAL camera (1920x1200 / 71.51°, 2026-12-07);
-  `airsim_settings.json`'s camera "0" is 1536x960 / 72° — a focal error corrupts both the
-  handover width and the terminal monocular range. For an AirSim run the mission writes the
-  simulator camera into the node's profile; the bridge (`sitl_parameters.yaml`) and the tracker
-  carry their own copy of it. Align them before any AirSim run.
+- Radar relay is OFF unless `radar.enable` / `launch_interceptor.py use_radar:=True`; never flown
+  with this guidance (ROS harness only)
+- The measured sight line is only as good as the focal length (`cam_fx_`, from `camera.intrinsics`, else from
+  `camera.width_px` and `camera.fov_deg`): it turns pixels into angles, and the controller's FOV
+  half-angles come from it (the observer stack reads the box size in pixels, a growth rate that is
+  the same at any pixel scale). The launch defaults carry the REAL camera (1920x1200 / 71.51°, 2026-12-07);
+  `airsim_settings.json`'s camera "0" is 1536x960 / 72° — a focal error corrupts the
+  sight line. For an AirSim run the mission writes the simulator camera into the node's profile;
+  the bridge (`sitl_parameters.yaml`) and the tracker carry their own copy of it. Align them
+  before any AirSim run.
 - `Eigen` is not declared in `package.xml` — rosdep won't install it; manual system install required
 - AirSim LESO facts (2026-11-25 recordings): the FC accel-fused attitude is 5-9 deg nose-up
   during the dive, so run `estimation.gyro_attitude_during_mission: true` for strapdown;
@@ -473,7 +494,7 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
   under the running batch, and the mission script is re-read per flight.
 - Acceptance-scenario launch timing: the launcher is released on the first interceptor control
   command (user decision 2026-11-26). Since 2026-12-04 that first command is the held boost's -
-  thrust_g along the body axis at zero body rates, for every backend and every launcher (user
+  thrust_g along the body axis at zero body rates, for every launcher (user
   decision "一律使用有保持助推", which supersedes the earlier `launch.attitude_hold false` for the
   AirSim tray; `--launch-attitude-hold` is gone) - and the guidance's pitch-over starts when the
   accelerometer shows the craft free: on the unlatched tray at lift-off. Keep the mission script's
@@ -561,8 +582,8 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
   seed frame is in that attitude (dropped), one heard after it is not (inserted) - the
   controller applies an increment, then builds the IMU frame that contains it and announces
   it just before that frame. The node therefore does not seed within 20 ms of hearing an
-  increment (`kIncrementTransitS`), so "heard before" cannot be a delivery re-order.
-  The controller dates increments with its own attitude task's clock, off the IMU grid: a
+  increment (`kIncrementTransitS`), so "heard before" cannot be a delivery re-order. The
+  controller dates increments with its own attitude task's clock, off the IMU grid: a
   date inside an integration step splits that step (`onStep` takes the rate and dt).
 - Bridge time stamps in simulator sessions (2026-11-26, review finding): the bridge client
   maps the first 4 bytes of a telemetry frame onto the host clock and runs its "timeline went
@@ -635,7 +656,11 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 See `tools/airsim_diag/README.md`. `batch.sh <tag> <N>` flies N recorded flights;
 `summarize.py <tag...>` tabulates scored / interpolated / true closest approach with exact
 Clopper-Pearson lower bounds; `replay_leso.cpp` replays a recording through the real
-estimator so a change is judged on the same flight.
+observer stack (`leso::LesoStack`) so a change is judged on the same flight.
+The debug array (`leso.csv`, `d0..d89` by position): `d34..d40` and `d75` are NaN since
+2026-12-28 (the positions of the former estimator's states and of the size Kalman filter's
+expansion, kept so nothing later shifts); `d86..d89` are the scale-free range's flags, the
+bearing's source and whether an expansion fit exists.
 `attitude_error.py <run...>` shows what a step of the TRUE attitude (a launcher snap, or one
 injected with `airsim_intercept_mission.py --truth-snap T:ROLL:PITCH:YAW`) did to the
 controller's and to this node's attitude, and how fast the simulator's correction healed it;

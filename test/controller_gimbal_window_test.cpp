@@ -23,12 +23,12 @@ namespace
 
     AdvancedHybridController controller(bool with_window)
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, 20.0, 65.0, HALF_V,
+        AdvancedHybridController c(5.0, 5.0, 20.0, 65.0, HALF_V,
                                    36.0 * DEG, 0.65, 12.0, true,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_gimbal(true);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);   // K_fwd 2, K_az 4, no dither
+        c.set_guidance_tuning(2.0, 4.0, 12.0);                       // K_fwd 2, K_az 4
         c.set_terminal_arrival(1.4, 35.0);                            // arrival laws on, as in flight
         if (with_window) {
             c.set_gimbal_window(20.0, 0.5);                            // a 20 deg window (the bound is 32 - los_el)
@@ -42,6 +42,16 @@ namespace
         double boresight;     // rad, measured camera elevation (NaN = none)
     };
 
+    // The observer's output as handed while it is inactive but a scale-free range is in hand
+    // (the node has a range only once the observer is active; the range-keyed laws - the arrival
+    // envelope here - are the same code).
+    LesoInput range_in_hand()
+    {
+        LesoInput leso;
+        leso.range_valid = true;
+        return leso;
+    }
+
     // One guidance tick; the vehicle is level and already flies at the commanded climb rate,
     // so a_z is zero and the forward tilt is shaped by the axial channel alone.
     std::vector<double> tick(AdvancedHybridController &c, const Step &s, double t)
@@ -49,9 +59,8 @@ namespace
         const Eigen::Vector3d relative(30.0, 0.0, s.dz);
         const double elevation = std::atan2(s.dz, 30.0);
         const double vz = std::min(std::max(s.dz * 1.5, 0.0), 20.0);
-        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
-                                 elevation, t, s.v_fwd, 35.0, vz, 0.0, 0.0,
-                                 Eigen::Vector3d::Zero(), s.boresight);
+        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, elevation, t, s.v_fwd, vz, 0.0,
+                                 Eigen::Vector3d::Zero(), s.boresight, range_in_hand());
     }
 
     void run(AdvancedHybridController &c, const Step &s, int ticks)
@@ -162,9 +171,8 @@ int main()
     {
         auto call = [](AdvancedHybridController &c) {
             return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 5.0 * DEG,
-                                     Eigen::Vector3d(30.0, 0.0, 10.0), Eigen::Vector3d::Zero(),
-                                     std::atan2(10.0, 30.0), 0.0, 20.0, 35.0, 15.0, 0.0, 0.0,
-                                     Eigen::Vector3d::Zero(), std::atan2(10.0, 30.0));
+                                     Eigen::Vector3d(30.0, 0.0, 10.0), std::atan2(10.0, 30.0), 0.0, 20.0, 15.0, 0.0,
+                                     Eigen::Vector3d::Zero(), std::atan2(10.0, 30.0), range_in_hand());
         };
         auto free_c = controller(false);
         const auto a = call(free_c);

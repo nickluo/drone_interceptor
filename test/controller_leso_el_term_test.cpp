@@ -1,4 +1,4 @@
-// Cap of the LESO backend's additive vertical term (LesoInput::el_term_max, node parameter
+// Cap of the observer's additive vertical term (LesoInput::el_term_max, node parameter
 // leso.el_term_max). In the additive mode (leso.vertical_pn = false) the elevation channel's
 // command enters the vertical acceleration as a term ramped in inside the terminal band and
 // clamped to +-(leso.el_term_max). The parameter was declared by the node but never read until
@@ -14,12 +14,6 @@
 
 namespace
 {
-    void require(bool condition, const char *message)
-    {
-        if (!condition)
-            throw std::runtime_error(message);
-    }
-
     void near(double got, double want, double tol, const char *message)
     {
         if (!(std::abs(got - want) <= tol)) {
@@ -36,11 +30,11 @@ namespace
 
     AdvancedHybridController controller()
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, 20.0, 65.0, HALF_V,
+        AdvancedHybridController c(5.0, 5.0, 20.0, 65.0, HALF_V,
                                    36.0 * DEG, 0.65, 12.0, true,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);
+        c.set_guidance_tuning(2.0, 4.0, 12.0);
         c.set_terminal_arrival(0.0, 35.0);   // arrival laws off: the cascade asks for no climb
         return c;
     }
@@ -51,9 +45,9 @@ namespace
     {
         const Eigen::Vector3d relative(RANGE, 0.0, 0.0);
         const std::vector<double> cmd = c.compute_control(
-            Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
-            0.0, t, 16.0, 35.0, 0.0, 0.0, 0.0, Eigen::Vector3d::Zero(),
-            std::numeric_limits<double>::quiet_NaN(), false, false, leso);
+            Eigen::Matrix3d::Identity(), 0.0, 0.0, relative,
+            0.0, t, 16.0, 0.0, 0.0, Eigen::Vector3d::Zero(),
+            std::numeric_limits<double>::quiet_NaN(), leso);
         return cmd[0];
     }
 
@@ -61,6 +55,8 @@ namespace
     {
         LesoInput leso;
         leso.active = true;
+        leso.range_valid = true;   // the node has a range in hand only once the observer is active; the
+                                   // terminal band's ramp is keyed on it (the law is the same code)
         leso.a_el = a_el;          // m/s^2 along e_el; at zero elevation all of it is vertical
         leso.lam_el = 0.0;
         leso.el_term_max = el_term_max;

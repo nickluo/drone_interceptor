@@ -52,7 +52,7 @@ WHAT IT MIRRORS (2026-12-17): config/harness_params.yaml - the frozen ROS harnes
 the C++ law as it stood then. The azimuth channel's zenith guard is cos^2(el) with no
 az_zenith_cos2 switch, the elevation command has no along-LOS part (leso.el_along_los), and the
 GuidanceConfig defaults are the harness's (a_lat_max 12, turn_radius_cap_factor 0.8, bank taper
-20/45). The vehicle's profile (config/relative_imm_ukf_params.yaml) flies other values for these
+20/45). The vehicle's profile (config/interceptor_params.yaml) flies other values for these
 since 2026-12-17; its switches are covered by the C++ tests (leso_guidance_test,
 controller_leso_along_los_test, controller_standing_start_climb_test,
 controller_launch_quarantine_test), not by this mirror.

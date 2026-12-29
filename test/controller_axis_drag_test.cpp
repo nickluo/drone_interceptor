@@ -55,18 +55,18 @@ namespace
     // speed-floor level, the launch boost never armed. `coeff` is the parameter under test.
     AdvancedHybridController controller(double coeff = 0.0, double v_des = V_DES)
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, v_des, 65.0, HALF_V, HALF_H, 0.65, 12.0, true,
-                                   M_PI / 2.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+        AdvancedHybridController c(5.0, 5.0, v_des, 65.0, HALF_V, HALF_H, 0.65, 12.0, true,
+                                   M_PI / 2.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_a_z_slew(20.0);
         c.set_gimbal(true);
         c.set_g(G);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(K_FWD, 4.0, 25.0, 0.0, 0.3, 15.0, 80.0);
+        c.set_guidance_tuning(K_FWD, 4.0, 25.0);
         c.set_range_smooth_tc(0.3);
         c.set_terminal_arrival(1.4, 35.0);
         c.set_arrival_axial_cap(0.0, 4.0);
-        c.set_terminal_speed_floor(23.0, 40.0, 0.6);
-        c.set_scale_free_speed_laws(1.4554, 20.0, 34.0);
+        c.set_terminal_speed_floor(23.0, 0.6);
+        c.set_scale_free_speed_laws(1.4554, 0.0, 20.0, 34.0);   // slope, floor, quarantine ceiling, terminal range
         c.set_turn_radius_cap_factor(1.0);
         c.set_axial_deadband(0.05);
         c.set_lateral_tilt_attenuation(65.0, 85.0);
@@ -115,15 +115,14 @@ namespace
         const Eigen::Vector3d relative(in.r_xy, 0.0, in.dz);
         const double los_el = std::atan2(in.dz, in.r_xy);
         LesoInput leso;
-        leso.backend = true;
         leso.active = !in.quarantine;
         leso.vertical_pn = !in.quarantine;
         leso.el_along_los = true;
         leso.lam_el = los_el;
         leso.range_valid = !in.quarantine;
-        return c.compute_control(in.R, 0.0, 0.0, relative, Eigen::Vector3d::Zero(), los_el, t,
-                                 in.closing, 0.0, in.climb, 0.0, 0.0, Eigen::Vector3d::Zero(),
-                                 los_el, false, false, leso, in.v_own);
+        return c.compute_control(in.R, 0.0, 0.0, relative, los_el, t,
+                                 in.closing, in.climb, 0.0, Eigen::Vector3d::Zero(),
+                                 los_el, leso, in.v_own);
     }
 
     // The commands of two controllers fed the same tick once the slews have settled: [0] carries the
@@ -183,7 +182,6 @@ namespace
             const double el = std::atan2(in.dz, in.r_xy);
             const double v_perp = vx * std::sin(el) - vz * std::cos(el);      // turns the sight line up
             LesoInput leso;
-            leso.backend = true;
             leso.active = true;
             leso.vertical_pn = true;
             leso.el_along_los = true;
@@ -191,9 +189,8 @@ namespace
             leso.range_valid = true;
             leso.a_el = std::clamp(5.0 * std::max(in.closing, 6.0) * v_perp / range, -A_LAT_MAX, A_LAT_MAX);
             const auto cmd = c.compute_control(in.R, 0.0, 0.0, Eigen::Vector3d(in.r_xy, 0.0, in.dz),
-                                               Eigen::Vector3d::Zero(), el, i * dt, in.closing, 0.0, in.climb,
-                                               0.0, 0.0, Eigen::Vector3d::Zero(), el, false, false, leso,
-                                               in.v_own);
+                                               el, i * dt, in.closing, in.climb, 0.0, Eigen::Vector3d::Zero(),
+                                               el, leso, in.v_own);
             pitch += (c.last_debug_.tilt_fwd - pitch) * dt / lag_s;
             const double thrust = std::min(cmd[0], T_MAX);
             saturation_s += (cmd[0] >= T_MAX) ? dt : 0.0;
@@ -250,8 +247,8 @@ int main()
 
         // the class's own default, in a controller that was never given the setter
         const double HALF_V_ = HALF_V, HALF_H_ = HALF_H;
-        AdvancedHybridController fresh(3.5, 5.0, 5.0, V_DES, 65.0, HALF_V_, HALF_H_, 0.65, 12.0, true,
-                                       M_PI / 2.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+        AdvancedHybridController fresh(5.0, 5.0, V_DES, 65.0, HALF_V_, HALF_H_, 0.65, 12.0, true,
+                                       M_PI / 2.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         fresh.set_axial_deadband(0.05);
         fresh.set_g(G);
         for (int i = 0; i < 150; ++i)

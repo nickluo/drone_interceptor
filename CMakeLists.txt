@@ -30,13 +30,13 @@ include_directories(
 # Main ROS2 Node
 # =============================================================================
 
-# Relative IMM-UKF version: IMM(3 models)-UKF target estimator + PN/IBVS controller.
-# No acados / codegen step — links only libm.
-add_executable(interceptor_node_relative_imm_ukf
-    src/interceptor_node_relative_imm_ukf.cpp
+# The interceptor node: the observer stack (leso_guidance.h) + the controller
+# (advanced_hybrid_controller.h). No acados / codegen step - links only libm.
+add_executable(interceptor_node
+    src/interceptor_node.cpp
 )
 
-ament_target_dependencies(interceptor_node_relative_imm_ukf
+ament_target_dependencies(interceptor_node
     rclcpp
     geometry_msgs
     nav_msgs
@@ -47,12 +47,12 @@ ament_target_dependencies(interceptor_node_relative_imm_ukf
     mavros_msgs
 )
 
-target_link_libraries(interceptor_node_relative_imm_ukf
+target_link_libraries(interceptor_node
     m
 )
 
 install(TARGETS
-  interceptor_node_relative_imm_ukf
+  interceptor_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -119,7 +119,7 @@ if(BUILD_TESTING)
     target_link_libraries(controller_leso_along_los_test m)
     add_test(NAME controller_leso_along_los_test COMMAND controller_leso_along_los_test)
 
-    # The leso backend's scale-free relative vector and speed laws (LesoInput::range_valid).
+    # The scale-free relative vector and speed laws (LesoInput::range_valid).
     add_executable(controller_scale_free_test test/controller_scale_free_test.cpp)
     target_link_libraries(controller_scale_free_test m)
     add_test(NAME controller_scale_free_test COMMAND controller_scale_free_test)
@@ -136,11 +136,9 @@ if(BUILD_TESTING)
     target_link_libraries(controller_launch_quarantine_test m)
     add_test(NAME controller_launch_quarantine_test COMMAND controller_launch_quarantine_test)
 
-    # Pins an airborne engagement and the boost without an accelerometer reading bit-for-bit against the
-    # tables recorded before the held-only boost refactor, the observer stack against its table re-recorded
-    # on 2026-12-21 for the width-free stack and the azimuth clamp's order, and the ground-launch-only
-    # guidance branches
-    # (test/rail_exit_golden.h).
+    # Pins the observer stack bit-for-bit against its table (test/rail_exit_golden.h, re-recorded on
+    # 2026-12-21 for the width-free stack and the azimuth clamp's order, unchanged by the reduction to
+    # the single guidance) and the from-rest law's branches.
     add_executable(controller_rail_exit_test test/controller_rail_exit_test.cpp)
     target_link_libraries(controller_rail_exit_test m)
     add_test(NAME controller_rail_exit_test COMMAND controller_rail_exit_test)
@@ -155,8 +153,8 @@ if(BUILD_TESTING)
         # controller's unit tests cannot see (the running node's parameter reads and log calls)
         add_test(NAME interceptor_node_startup_test
                  COMMAND ${Python3_EXECUTABLE} -B interceptor_node_startup_test.py
-                         $<TARGET_FILE:interceptor_node_relative_imm_ukf>
-                         ${CMAKE_CURRENT_SOURCE_DIR}/config/relative_imm_ukf_params.yaml
+                         $<TARGET_FILE:interceptor_node>
+                         ${CMAKE_CURRENT_SOURCE_DIR}/config/interceptor_params.yaml
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test)
     endif()
 
@@ -177,6 +175,14 @@ if(BUILD_TESTING)
     add_executable(leso_eta_gate_test test/leso_eta_gate_test.cpp)
     target_link_libraries(leso_eta_gate_test m)
     add_test(NAME leso_eta_gate_test COMMAND leso_eta_gate_test)
+
+    # Bit identity of the whole guidance chain in closed loop (observer stack, controller and the
+    # node's glue between them, restated in the test) against the tables recorded from commit
+    # 2f012bd, the source before the node was reduced to the leso backend
+    # (test/guidance_chain_golden.h): five engagements, every value hashed.
+    add_executable(guidance_chain_test test/guidance_chain_test.cpp)
+    target_link_libraries(guidance_chain_test m)
+    add_test(NAME guidance_chain_test COMMAND guidance_chain_test)
 endif()
 
 ament_package()

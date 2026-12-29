@@ -1,6 +1,6 @@
 #pragma once
 
-// LESO guidance backend — gyro-decoupled LOS filter + per-channel 3rd-order
+// The interceptor's guidance observer — gyro-decoupled LOS filter + per-channel 3rd-order
 // multi-rate LESO + eta (1/t_go) estimator for high-dynamic-target interception.
 //
 // The Python prototype (prototype/leso_core.py, closed-loop in
@@ -30,8 +30,9 @@
 //     is scale-free (PN on the measured ownship closing speed, APN bias on
 //     r_hat = Vc_own/eta).
 //   - The optical expansion eta comes from a causal local slope of the box
-//     size (EtaSlopeEstimator, 2026-11-30), not from the size Kalman filter,
-//     which assumed 15% size noise and was clamped at 0.25. The quotient
+//     size (EtaSlopeEstimator, since 2026-11-30), not from the size Kalman
+//     filter that preceded it (15% size noise assumed, clamped at 0.25; that
+//     filter was removed on 2026-12-28). The quotient
 //     Vc_own / eta is noisy (the fit's end-point slope) and its first fits
 //     are off by 2-4x, so the stack forms R_sf from it with a ramp-free
 //     robust smoother (updateRange): the median of R + ownship closing
@@ -44,8 +45,7 @@
 //     is over - by then the fit has 2 s of history, and the smoother's
 //     ring starts clean.
 //   - eta is carried from the fit's newest frame to now with d eta/dt = eta^2
-//     + u eta (exact for constant-V closing; it covers the box latency); the
-//     legacy size Kalman filter below predicts eta += eta^2*dt the same way.
+//     + u eta (exact for constant-V closing; it covers the box latency).
 //   - Guards: |lam_dot|-scheduled N, eta-keyed authority ramp and close
 //     attenuation, x2 deadband, the az channel's kinematic cos(el) inside the
 //     a_lat_max clamp (cos^2(el) only by the declared default), d-hat feedforward
@@ -63,8 +63,6 @@
 namespace leso {
 
 inline constexpr double kDefaultWo = 15.0;   // rad/s (sweeps: 15 beats 22/28)
-inline constexpr double kEtaMin = 0.25;      // 1/s  (t_go <= 4 s)
-inline constexpr double kEtaMax = 10.0;      // 1/s  (t_go >= 0.1 s)
 
 // ---------------------------------------------------------------------------
 // LOS basis (ENU z-up): lambda_az = atan2(q_y, q_x), lambda_el = +asin(q_z).
@@ -359,94 +357,12 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Eta (1/t_go) filter: log-scale [xi, eta] Kalman, CV xi / eta^2 propagate.
-// ---------------------------------------------------------------------------
-struct EtaConfig {
-    double q_eta = 0.02;       // (1/s)^2/s process PSD of eta (AirSim yaml 0.01)
-    double sigma_px = 2.0;     // px, bbox size additive 1-sigma noise
-    double sigma_frac = 0.0;   // MULTIPLICATIVE size noise (AirSim yaml 0.15 — its tracker
-                               // over-bound jitter is +-15-25% of the size —
-                               // dominant at large bboxes; a px-only model
-                               // under-estimates r ~5x and the eta state gets
-                               // slammed to its floor, starving PN lead:
-                               // observed 14.55 m miss, 2026-11-19)
-    double r_var_floor = 0.01; // absolute r floor
-};
-
-class EtaFilter {
-public:
-    explicit EtaFilter(const EtaConfig& cfg = EtaConfig()) : cfg_(cfg) {}
-
-    void reset() { initialized_ = false; t_last_ = -1.0; s_ = 0.01; }
-
-    bool initialized() const { return initialized_; }
-    double s() const { return s_; }                       // last size = px/fx (~ W/R)
-    double eta() const { return clamp(eta_, kEtaMin, kEtaMax); }
-    double etaRaw() const { return eta_; }
-
-    void update(double size_px, double fx, double t) {
-        s_ = std::max(size_px, 1.0) / std::max(fx, 1.0);
-        const double xi_meas = std::log(std::max(s_, 1e-4));
-        // multiplicative + additive size-noise model with a floor (see
-        // EtaConfig.sigma_frac)
-        const double r_var = std::max({
-            std::pow(cfg_.sigma_px / std::max(size_px, 1.0), 2),
-            cfg_.sigma_frac * cfg_.sigma_frac,
-            cfg_.r_var_floor });
-        if (!initialized_) {
-            xi_ = xi_meas;
-            eta_ = 0.3;
-            P_ = Eigen::Matrix2d::Zero();
-            P_(0, 0) = r_var;
-            P_(1, 1) = 0.25;
-            initialized_ = true;
-            t_last_ = t;
-            return;
-        }
-        const double dt = clamp(t - t_last_, 0.005, 0.2);
-        t_last_ = t;
-        // predict: xi += eta*dt; eta += eta^2*dt (exact for constant-V closing;
-        // a plain-CV predict under-estimates eta 30-50% mid-course)
-        xi_ += eta_ * dt;
-        eta_ = clamp(eta_ + eta_ * eta_ * dt, kEtaMin, kEtaMax);
-        Eigen::Matrix2d F = Eigen::Matrix2d::Identity();
-        F(0, 1) = dt;
-        F(1, 1) = 1.0 + 2.0 * eta_ * dt;      // Jacobian of the eta^2 propagate
-        Eigen::Matrix2d Q = Eigen::Matrix2d::Zero();
-        Q(0, 0) = cfg_.q_eta * dt * dt * dt / 3.0;
-        Q(0, 1) = Q(1, 0) = cfg_.q_eta * dt * dt / 2.0;
-        Q(1, 1) = cfg_.q_eta * dt;
-        P_ = F * P_ * F.transpose() + Q;
-        // update on xi
-        const double y = xi_meas - xi_;
-        const double S = P_(0, 0) + r_var;
-        const double k0 = P_(0, 0) / S;
-        const double k1 = P_(1, 0) / S;
-        xi_ += k0 * y;
-        eta_ = clamp(eta_ + k1 * y, kEtaMin, kEtaMax);
-        // Joseph form
-        Eigen::Matrix2d IKH = Eigen::Matrix2d::Identity();
-        IKH(0, 0) -= k0;
-        IKH(0, 1) -= 0.0;
-        Eigen::Matrix2d K; K << k0, 0.0, k1, 0.0;
-        P_ = IKH * P_ * IKH.transpose() + K * Eigen::Matrix2d::Identity() * r_var * K.transpose();
-    }
-
-private:
-    EtaConfig cfg_;
-    double xi_ = 0.0, eta_ = 0.0, s_ = 0.01;
-    Eigen::Matrix2d P_ = Eigen::Matrix2d::Identity() * 0.25;
-    bool initialized_ = false;
-    double t_last_ = -1.0;
-};
-
-// ---------------------------------------------------------------------------
 // Optical expansion from the box size: a causal local slope.
 //
 // The box size s (px) of a target of apparent width W at range R is s = W fx / R, so
-// eta = -d ln R / dt = d ln s / dt as long as W does not change. The EtaFilter above
-// assumes 15% multiplicative size noise and a 10% variance floor and is clamped to
-// >= 0.25. The boxes the tracker publishes have about 2% fast scatter (recordings of
+// eta = -d ln R / dt = d ln s / dt as long as W does not change. The size-Kalman filter
+// this estimator replaced (the expansion filter until 2026-11-30) assumed 15%
+// multiplicative size noise and a 10% variance floor and was clamped to >= 0.25. The boxes the tracker publishes have about 2% fast scatter (recordings of
 // 2026-11-30), so that filter is far too slow (time constants of seconds), jumps at
 // start-up, and sits on its floor for most of the flight beyond 35 m (true eta
 // 0.11-0.23). This estimator takes the information as it is:
@@ -461,7 +377,7 @@ private:
 // On the recordings (50 flights, causal, tools/airsim_diag/width_prior): without
 // the two additions below, eta / true eta = 0.90 / 0.94 / 0.89 / 0.84 / 0.81 at
 // 35-50 / 25-35 / 15-25 / 10-15 / 5-10 m with p10-p90 within +-8..20%, against
-// 1.21 / 0.78 / 0.72 / 0.70 / 0.63 within +-40..50% for the EtaFilter. Beyond 50 m
+// 1.21 / 0.78 / 0.72 / 0.70 / 0.63 within +-40..50% for the size-Kalman filter. Beyond 50 m
 // (eta ~0.12: the box grows 0.1 px per frame) the spread stays wide.
 // The bias left inside 25 m is not the target's appearance but the tracker: nanotrack
 // updates the box size with  size <- size (1 - lr) + regressed lr  (lr = 0.348 x
@@ -478,7 +394,7 @@ private:
 // is flat to 1.5 % from 35 m down to 10 m (it fell to 0.85 at 5-10 m without).
 // In flight (the node's debug array against the truth; eta / true eta, median, 50-80 m then
 // 35-50 ... 3-5 m): the 16 flights of tauC (2026-12-01, the estimator without the mark):
-// 0.89 / 0.94 / 1.01 / 0.97 / 0.99 / 1.00 / 0.96, the EtaFilter on the same flights 2.26 /
+// 0.89 / 0.94 / 1.01 / 0.97 / 0.99 / 1.00 / 0.96, the size-Kalman filter on the same flights 2.26 /
 // 1.20 / 0.76 / 0.74 / 0.71 / 0.65 / 0.57; the 12 new flights of 2026-12-02 (the estimator
 // without the mark): 0.89 / 0.98 / 1.00 / 0.99 / 0.99 / 0.97 / 0.96. This stack replayed on
 // 138 recordings (tools/airsim_diag/width_prior/stack_validate.py, with the tracker's marks):
@@ -529,7 +445,7 @@ private:
 // 2.5-80 m; 16 of 17,536 including the last frames inside 2.5 m, where 5 are post-contact).
 // Over the 1.5 s after each
 // of the 78 the mean relative error of the expansion (median over them) is 0.28 with the
-// mark, 0.53 without it, 1.08 for the EtaFilter; the worst error's median 0.75, 1.10,
+// mark, 0.53 without it, 1.08 for the size-Kalman filter; the worst error's median 0.75, 1.10,
 // 8.73. A mark without any step costs the carried settling time and the restart only
 // (exact sizes: within 6 % of what the fit carried anyway).
 // On synthetic changes (test/leso_eta_gate_test.cpp, leso_eta_slope_test.cpp; 2 % size
@@ -1149,7 +1065,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Guidance-side configuration (leso.* node parameters, sigma_px from perception.bbox_size_std_dev, and a few struct-only defaults).
+// Guidance-side configuration (the leso.* node parameters and a few struct-only defaults).
 // ---------------------------------------------------------------------------
 struct LesoParams {
     // normal channel
@@ -1165,7 +1081,6 @@ struct LesoParams {
     double a_lat_max = 12.0;       // m/s^2 per-channel clamp (HARNESS default;
                                    // the vehicle profile sets its own: [LESO-CFG] alat=)
     // endgame guards
-    double eta_gain_cap = 2.5;     // unused: loaded by the node, never read (kept for compatibility)
     double vc_own_floor = 6.0;     // m/s, floor on the ownship-closing PN speed
                                    // (early flight / abeam geometry)
     // Scale-free APN bias: a_bias = (N/2)*kR*R_hat*(d_hat - 2*eta*lamdot),
@@ -1246,25 +1161,17 @@ struct LesoParams {
     // estimator, nothing is measured into the range) — the pitch-over delivers +-0.5 rad
     // LOS outliers (el swings 0.9->0.02 rad in 0.4 s) that would poison x2/d. 0 = off.
     double quarantine_s = 0.0;
-    // observer / filters
+    // observer
     double wo = kDefaultWo;
     double d_max = 15.0;
     double innov_gate = 0.35;
-    double sigma_px = 2.0;
-    // eta-filter noise model (see EtaConfig): AirSim tracker size jitter is
-    // dominantly MULTIPLICATIVE (+-15-25% over-bound variance), not additive-px
-    double eta_q = 0.02;            // (1/s)^2/s (HARNESS; AirSim yaml 0.01)
-    double eta_sigma_frac = 0.0;    // multiplicative 1-sigma (HARNESS; AirSim 0.15)
-    double eta_r_floor = 0.01;      // absolute r floor
-    // ---- optical expansion eta and the observer's input scale b0 (~1/R) ----
-    enum class EtaEstimator { Kalman, Slope };
-    EtaEstimator eta_estimator = EtaEstimator::Slope;      // EtaSlopeEstimator; Kalman = the EtaFilter
+    // ---- optical expansion eta (EtaSlopeEstimator) and the observer's input scale b0 (~1/R) ----
     double eta_window_min = 0.3;    // s, shortest fit window
     double eta_window_max = 1.5;    // s, longest fit window
     double eta_window_gain = 0.4;   // s, window = clamp(gain / eta, min, max)
     double eta_reject_sigma = 3.0;  // robust sigmas; 0 = no outlier rejection
     double eta_size_tau = 0.10;    // s, time constant of the tracker's box-size filter, undone
-                                    // by the slope estimator (LesoParams::EtaEstimator::Slope)
+                                    // by the slope estimator
     double eta_carry_max = 0.5;     // s, longest carry of the fit to now; beyond it the scale-free range
                                     // is dead-reckoned on the ownship closing speed
     // ---- the scale-free range R_sf = Vc_own / eta ----
@@ -1278,8 +1185,8 @@ struct LesoParams {
     double range_window_s = 0.6;
 };
 
-// What the node hands the controller in place of a range while none is formed on the leso
-// backend: far beyond every range-keyed gate, finite so that the ratios of the relative
+// What the node hands the controller in place of a range while none is formed: far beyond
+// every range-keyed gate, finite so that the ratios of the relative
 // vector (dz / r_xy) stay defined.
 inline constexpr double kRangeUnknown = 1.0e4;
 
@@ -1306,7 +1213,6 @@ struct LesoOutput {
     double d_az = 0.0, d_el = 0.0;
     double b0 = 0.0, eta = 0.0;      // 1 / R_sf, 0 without a range (~1/R); 1/t_go
     double eta_meas = 0.0;          // 1/s, slope fit at the newest frame (not carried)
-    double eta_legacy = 0.0;        // 1/s, the EtaFilter's value (kept running for comparison)
     double eta_slope_raw = 0.0;     // 1/s, slope of ln(size) as the tracker's filtered size has it
     int eta_gate_frames = 0;        // frames the gate kept out of the fits since the reset
     int eta_gate_reanchors = 0;     // box level steps the gate removed since the reset
@@ -1346,13 +1252,12 @@ struct LesoOutput {
 class LesoStack {
 public:
     explicit LesoStack(const LesoParams& p = LesoParams())
-        : p_(p), az_(channelCfg(p)), el_(channelCfg(p)), eta_(etaCfg(p)), slope_(etaSlopeCfg(p)) {}
+        : p_(p), az_(channelCfg(p)), el_(channelCfg(p)), slope_(etaSlopeCfg(p)) {}
 
     void setParams(const LesoParams& p) {
         p_ = p;
         az_ = MultiRateLESO3(channelCfg(p));
         el_ = MultiRateLESO3(channelCfg(p));
-        eta_ = EtaFilter(etaCfg(p));
         slope_ = EtaSlopeEstimator(etaSlopeCfg(p));
         reinit_pending_ = false;
     }
@@ -1362,14 +1267,11 @@ public:
     void reset(double t_reset = -1.0, bool ground_launch = false) {
         az_ = MultiRateLESO3(channelCfg(p_));
         el_ = MultiRateLESO3(channelCfg(p_));
-        eta_.reset();
         slope_.reset();
         reinit_pending_ = false;
         x2_az_f_ = 0.0;
         x2_el_f_ = 0.0;
-        size_idx_ = 0;
         hist_idx_ = 0;
-        for (auto& v : size_hist_) v = 0.0;
         for (int i = 0; i < 5; ++i) { az_hist_[i] = 0.0; el_hist_[i] = 0.0; }
         t_reset_ = t_reset;
         eta_ema_ = 0.0;
@@ -1395,11 +1297,12 @@ public:
     bool rangeValid() const { return range_valid_; }
 
     // Decoupled LOS measurement (world frame, from the timestamp-matched camera
-    // pose + pixel ray) + bbox size. Returns false when the frame was rejected.
+    // pose + pixel ray) + the box's width and height (px): their geometric mean's growth is
+    // the optical expansion. Returns false when the frame is rejected.
     // tracker_reinit: the tracker re-initialised its box on this frame (its message says so);
     // it reaches the expansion estimator with the first frame fed to it (the marked frame itself in the launch quarantine).
     bool visionUpdate(double lam_az_meas, double lam_el_meas, double size_px,
-                      double fx, double t_cam, double t_state_now, double size_y_px = -1.0,
+                      double t_cam, double t_state_now, double size_y_px = -1.0,
                       bool tracker_reinit = false) {
         reinit_pending_ = reinit_pending_ || tracker_reinit;
         // Launch-phase quarantine: the two angle channels are held (the pitch-over delivers
@@ -1439,17 +1342,6 @@ public:
         fed_az_ = az_h; fed_el_ = el_h; fed_t_ = t_cam;
         fed_ok_ = ok_az && ok_el;
         if (!(ok_az && ok_el)) return false;   // one glitched channel => reject
-        // median-of-5 size prefilter: the tracker's over-bound jitter makes
-        // single-frame sizes jump +-25% (observed 107.9->133->120 px through
-        // closest approach); the median feeds the legacy EtaFilter only (the slope estimator takes the raw width and height)
-        size_hist_[size_idx_ % 5] = size_px;
-        ++size_idx_;
-        double sorted[5];
-        const int n = std::min(size_idx_, 5);
-        for (int i = 0; i < 5; ++i) sorted[i] = size_hist_[i];
-        std::sort(sorted, sorted + 5);
-        const double size_med = sorted[n / 2];
-        eta_.update(size_med, fx, t_cam);
         // the slope estimator reads the geometric mean of width and height: the lower
         // fast scatter (1.7% against 2.2%) and the steadier start-up
         if (slope_.update(size_px, size_y_px < 0.0 ? size_px : size_y_px, t_cam, reinit_pending_)) {
@@ -1471,13 +1363,12 @@ public:
         const double az = init ? az_.lam() : (has_held_ ? held_az_ : 0.0);
         const double el = init ? el_.lam() : (has_held_ ? held_el_ : 0.0);
         const Eigen::Vector3d e_R = losRAz(az, el);
-        const bool slope_eta = (p_.eta_estimator == LesoParams::EtaEstimator::Slope);
         // d eta / dt = eta^2 + u eta with u = (ownship acceleration along the sight line) /
         // ownship closing speed: carries the fit over the box latency
         const double u = (std::isfinite(vc_own) && std::abs(vc_own) > 1.0) ? a_world.dot(e_R) / vc_own : 0.0;
-        const double eta = slope_eta ? slope_.eta(t_now, std::isfinite(u) ? u : 0.0) : eta_.eta();
+        const double eta = slope_.eta(t_now, std::isfinite(u) ? u : 0.0);
         const bool quarantined = p_.quarantine_s > 0.0 && t_now - t_reset_ < p_.quarantine_s;
-        updateRange(t_now, dt, eta, vc_own, slope_eta, quarantined);
+        updateRange(t_now, dt, eta, vc_own, quarantined);
         out.range_sf = range_sf_;
         out.range_raw = range_raw_;
         out.range_valid = range_valid_;
@@ -1505,7 +1396,6 @@ public:
         out.eta_gate_reanchors = slope_.reanchors();
         out.eta_gate_releases = slope_.releases();
         out.eta_tracker_reinits = slope_.reinits();
-        out.eta_legacy = eta_.eta();
         out.eta_window = slope_.window();
         out.eta_fit_sigma = slope_.fitSigma();
         out.eta_fit_n = slope_.fitFrames();
@@ -1611,8 +1501,7 @@ private:
     static constexpr int kRangeRing = 128;        // samples: 1.28 s at 100 Hz
     static constexpr int kRangeMinMedian = 5;     // fewer in the window: the newest sample alone
 
-    void updateRange(double t_now, double dt, double eta, double vc_own, bool slope_eta,
-                     bool quarantined)
+    void updateRange(double t_now, double dt, double eta, double vc_own, bool quarantined)
     {
         const double vc = (std::isfinite(vc_own) && vc_own > 0.0) ? vc_own : 0.0;
         // the displacement advances by the time that actually passed since the last tick (not by
@@ -1624,10 +1513,8 @@ private:
             range_closed_ += vc * elapsed;
         has_range_t_ = true;
         t_range_prev_ = t_now;
-        // a fresh expansion: the slope estimator's fit within eta_carry_max of now, or (the
-        // former Kalman filter, LesoParams::EtaEstimator::Kalman) that filter's state
-        const bool fresh = slope_eta ? (slope_.initialized() && (t_now - slope_.lastFitStamp()) <= p_.eta_carry_max)
-                                     : eta_.initialized();
+        // a fresh expansion: the slope estimator's fit within eta_carry_max of now
+        const bool fresh = slope_.initialized() && (t_now - slope_.lastFitStamp()) <= p_.eta_carry_max;
         range_measured_ = !quarantined && fresh && std::isfinite(eta) && eta > 0.0 && vc >= p_.vc_own_floor;
         if (range_measured_) {
             range_raw_ = vc / eta;
@@ -1693,15 +1580,6 @@ private:
         c.innov_gate = p.innov_gate;
         return c;
     }
-    static EtaConfig etaCfg(const LesoParams& p) {
-        EtaConfig e;
-        e.sigma_px = p.sigma_px;
-        e.sigma_frac = p.eta_sigma_frac;
-        e.r_var_floor = p.eta_r_floor;
-        e.q_eta = p.eta_q;
-        return e;
-    }
-
     // `scale` multiplies the demand inside the clamp: the azimuth channel's kinematic factor
     // (cos of the sight line's elevation), 1 for the elevation channel. The clamp is on the command
     // as the channel gives it out - the azimuth command is a horizontal acceleration, and the
@@ -1747,8 +1625,7 @@ private:
 
     LesoParams p_;
     MultiRateLESO3 az_, el_;
-    EtaFilter eta_;
-    EtaSlopeEstimator slope_;       // the expansion estimate (LesoParams::eta_estimator)
+    EtaSlopeEstimator slope_;       // the expansion estimate
     double x2_az_f_ = 0.0;         // control-side smoothed lam_dot
     double x2_el_f_ = 0.0;
     double eta_ema_ = 0.0;                      // authority-ramp eta EMA
@@ -1764,8 +1641,6 @@ private:
     double t_range_prev_ = 0.0;                // ... the time of the last one (the displacement's time base)
     bool has_held_ = false;                     // a box was seen before the observer's first measurement
     double held_az_ = 0.0, held_el_ = 0.0;      // ... its line of sight
-    double size_hist_[5] = {0, 0, 0, 0, 0};   // median-of-5 size prefilter
-    int size_idx_ = 0;
     bool reinit_pending_ = false;    // a marked frame was seen; it reaches the expansion estimator with the first frame fed to it (the marked one itself, in the quarantine or once the channels accept it)
     double az_hist_[5] = {0, 0, 0, 0, 0};      // Hampel angle windows
     double el_hist_[5] = {0, 0, 0, 0, 0};

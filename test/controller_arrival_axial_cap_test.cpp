@@ -34,11 +34,11 @@ namespace
 
     AdvancedHybridController controller()
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, 20.0, 65.0, HALF_V,
+        AdvancedHybridController c(5.0, 5.0, 20.0, 65.0, HALF_V,
                                    36.0 * DEG, 0.65, 12.0, true,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);   // K_fwd 2, K_az 4, no dither
+        c.set_guidance_tuning(2.0, 4.0, 12.0);   // K_fwd 2, K_az 4
         c.set_terminal_arrival(1.4, 35.0);                            // arrival laws on, as in flight
         return c;
     }
@@ -50,15 +50,24 @@ namespace
         double vz;            // m/s, own climb rate
     };
 
+    // The observer's output as handed while it is inactive but a scale-free range is in hand:
+    // the arrival envelope and its axial cap are keyed on the range (the node has a range only
+    // once the observer is active; the laws are the same code).
+    LesoInput range_in_hand()
+    {
+        LesoInput leso;
+        leso.range_valid = true;
+        return leso;
+    }
+
     // One guidance tick; the vehicle is level and already flies at the commanded climb rate,
     // so a_z is zero and only the axial channel shapes the command.
     std::vector<double> tick(AdvancedHybridController &c, const Step &s, double t)
     {
         const Eigen::Vector3d relative(s.dx, 0.0, s.dz);
         const double elevation = std::atan2(s.dz, s.dx);
-        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, Eigen::Vector3d::Zero(),
-                                 elevation, t, s.v_fwd, 35.0, s.vz, 0.0, 0.0,
-                                 Eigen::Vector3d::Zero(), std::numeric_limits<double>::quiet_NaN());
+        return c.compute_control(Eigen::Matrix3d::Identity(), 0.0, 0.0, relative, elevation, t, s.v_fwd, s.vz, 0.0,
+                                 Eigen::Vector3d::Zero(), std::numeric_limits<double>::quiet_NaN(), range_in_hand());
     }
 
     // Speed demand of the last tick, after the controller has settled on this geometry.

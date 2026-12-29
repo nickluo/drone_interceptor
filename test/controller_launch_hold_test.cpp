@@ -38,12 +38,12 @@ namespace
     AdvancedHybridController controller_with(double k_att, double k_yaw)
     {
         const double half_v = std::atan((960.0 / 1536.0) * std::tan(36.0 * M_PI / 180.0));
-        AdvancedHybridController c(3.5, k_att, k_yaw, 20.0, 65.0, half_v,
+        AdvancedHybridController c(k_att, k_yaw, 20.0, 65.0, half_v,
                                    36.0 * M_PI / 180.0, 0.65, 12.0, true,
-                                   0.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+                                   0.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_gimbal(true);
         c.set_vertical_climb(20.0, 20.0, 1.5, 2.0);
-        c.set_guidance_tuning(2.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);
+        c.set_guidance_tuning(2.0, 4.0, 12.0);
         return c;
     }
 
@@ -66,17 +66,18 @@ namespace
         double los_rate = 0.0;
     };
 
-    // One control tick: [thrust, wx, wy, wz]; the target 30 m ahead at height dz.
+    // One control tick: [thrust, wx, wy, wz]; the target 30 m ahead at height dz. The observer
+    // is active, with its scale-free range in hand as the node hands it once it is.
     std::vector<double> tick(AdvancedHybridController& c, const State& s)
     {
         const Eigen::Vector3d relative(30.0, 0.0, s.dz);
         const double elevation = std::atan2(s.dz, 30.0);
         LesoInput leso;
         leso.active = true;
+        leso.range_valid = true;
         leso.yaw_rate_ff = s.yaw_ff;
-        return c.compute_control(s.R, s.az_bore, s.los_az_err, relative, Eigen::Vector3d::Zero(),
-                                 elevation, s.t, 0.0, 35.0, s.v_z, 0.0, s.los_rate,
-                                 Eigen::Vector3d::Zero(), elevation, false, false, leso, s.v_own);
+        return c.compute_control(s.R, s.az_bore, s.los_az_err, relative, elevation, s.t, 0.0, s.v_z, s.los_rate,
+                                 Eigen::Vector3d::Zero(), elevation, leso, s.v_own);
     }
 
     double rate(const std::vector<double>& cmd)
@@ -123,15 +124,16 @@ int run()
         auto anywhere = controller(); set_launch(anywhere);
         require(rate(tick(anywhere, a)) < 1e-9, "boost: the camera boresight does not enter the hold");
     }
-    // A lateral PN demand during the hold asks for no roll (the 12-06-28 launch sweep: the body
-    // banked +-60 deg during a launch pitch-over and walked the target out of the FOV): mounted
-    // 44 deg nose-down, the target 30 m ahead and 10 m below, a bearing rate of 0.5 rad/s.
+    // A lateral demand of the bearing-rate law during the hold asks for no roll (the 12-06-28
+    // launch sweep: the body banked +-60 deg during a launch pitch-over and walked the target out
+    // of the FOV): mounted 44 deg nose-down, the target 30 m ahead and 10 m below, a bearing rate
+    // of 0.5 rad/s, the observer inactive as in the launch quarantine (no scale-free range).
     {
         const Eigen::Vector3d below(30.0, 0.0, -10.0);
         const double el = std::atan2(-10.0, 30.0);
         auto lateral = [&](AdvancedHybridController& c) {
-            return c.compute_control(mounted(44.0), 0.0, 0.0, below, Eigen::Vector3d::Zero(), el, 0.0,
-                                     10.0, 35.0, 0.0, 0.0, 0.5, Eigen::Vector3d::Zero(), el);
+            return c.compute_control(mounted(44.0), 0.0, 0.0, below, el, 0.0, 10.0, 0.0, 0.5,
+                                     Eigen::Vector3d::Zero(), el);
         };
         auto free_c = controller();
         require(std::abs(lateral(free_c)[1]) > 0.3,
@@ -503,8 +505,8 @@ int run()
         const auto n = tick(never, grounded);
         require(!never.launch_boost_active() && !never.ground_launch() && n[0] <= 2.0 * G + 1e-9 && rate(n) > 0.1,
                 "the boost must not fire without a ground launch (the guidance asks for the tilt, no boost thrust)");
-        // The ground-launch gate - the legacy lateral law's form during the observer's quarantine
-        // (controller_rail_exit_test.cpp pins the law) - is latched by begin_ground_launch()
+        // The ground-launch gate - the bearing-rate law's from-rest form during the observer's
+        // quarantine (controller_rail_exit_test.cpp pins the law) - is latched by begin_ground_launch()
         // alone: it outlives the boost and is cleared only with the other launch state.
         {
             State q; q.R = mounted(44.0);

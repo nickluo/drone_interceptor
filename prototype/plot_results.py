@@ -20,7 +20,7 @@ import matplotlib.pyplot as plt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INTERCEPT_RANGE = 1.0  # m, success radius used by ros2_sim_node.py
-ORDER = ["nominal", "crossing", "maneuvering", "dropout", "noise", "wrong_w"]
+ORDER = ["nominal", "crossing", "maneuvering", "dropout", "noise"]
 
 # scenario -> (label, target-motion hint) for titles
 HINT = {
@@ -29,7 +29,6 @@ HINT = {
     "maneuvering": "sinusoidal weave",
     "dropout": "bbox dropout 6-8s",
     "noise": "heavy meas noise",
-    "wrong_w": "wrong size prior",
 }
 
 

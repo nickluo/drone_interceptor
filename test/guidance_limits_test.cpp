@@ -13,76 +13,34 @@ void require(bool condition)
 
 int main()
 {
-    require(bounded_target_axial_speed(2.5, -1, 3) == 1.5);
-    require(bounded_target_axial_speed(5, -5, 3) == 0);
-    require(bounded_target_axial_speed(5, 30, 3) == 0);
-    require(bounded_target_axial_speed(5, -30, 3) == 0);
-    require(bounded_target_axial_speed(2, -3.5, 3) == -1.5);
-    require(terminal_speed_floor_cap(20, 1.5, 3, 120, 120, 0.02, 0.05) == 3);
-    require(terminal_speed_floor_cap(20, 1.5, 3, 119, 120, 0.02, 0.05) == 1.5);
-    require(terminal_speed_floor_cap(20, 1.5, 3, 120, 120, 0.06, 0.05) == 1.5);
-    require(terminal_speed_floor_cap(2, 1.5, 3, 120, 120, 0.02, 0.05) == 2);
-    bool invalid_terminal_floor = false;
-    try {
-        terminal_speed_floor_cap(20, 1.5, 3, 120, 0, 0.02, 0.05);
-    } catch (const std::invalid_argument&) {
-        invalid_terminal_floor = true;
+    // A pixel off the principal point is a sight line in the world: the pinhole ray through
+    // fx/fy, turned by the camera extrinsic into the body and by the attitude into the world.
+    {
+        const Eigen::Matrix3d identity = Eigen::Matrix3d::Identity();
+        require((pixelToLosNav(0.0, 0.0, 1000.0, 1000.0, identity, identity) -
+                 Eigen::Vector3d(0.0, 0.0, 1.0)).norm() < 1e-12);
+        require((pixelToLosNav(1000.0, 0.0, 1000.0, 1000.0, identity, identity) -
+                 Eigen::Vector3d(1.0, 0.0, 1.0).normalized()).norm() < 1e-12);
+        require((pixelToLosNav(0.0, -500.0, 1000.0, 1000.0, identity, identity) -
+                 Eigen::Vector3d(0.0, -0.5, 1.0).normalized()).norm() < 1e-12);
+        // a fixed camera on a rotated body: the camera ray turns with the body
+        const Eigen::Matrix3d R_b2n = Eigen::AngleAxisd(.4, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+                                     Eigen::AngleAxisd(.3, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        require((pixelToLosNav(120.0, -80.0, 1000.0, 1100.0, R_b2n, identity) -
+                 (R_b2n * Eigen::Vector3d(.12, -80.0 / 1100.0, 1.0).normalized()).normalized()).norm() < 1e-12);
+        // the node's synthetic extrinsic of the semi-strapdown gimbal, R_b2c = q^T R_b2n (q the
+        // camera's attitude in the world): the camera ray in the world, q x ray, whatever the body does
+        const Eigen::Matrix3d q_c2n = Eigen::AngleAxisd(1.1, Eigen::Vector3d::UnitX()).toRotationMatrix() *
+                                     Eigen::AngleAxisd(-.7, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        const Eigen::Matrix3d R_b2c = q_c2n.transpose() * R_b2n;
+        const Eigen::Vector3d ray_cam(.12, -80.0 / 1100.0, 1.0);
+        require((pixelToLosNav(120.0, -80.0, 1000.0, 1100.0, R_b2n, R_b2c) -
+                 (q_c2n * ray_cam).normalized()).norm() < 1e-12);
+        require((pixelToLosNav(120.0, -80.0, 1000.0, 1100.0, R_b2n, R_b2c) -
+                 pixelToLosNav(120.0, -80.0, 1000.0, 1100.0, identity, q_c2n.transpose())).norm() < 1e-12);
     }
-    require(invalid_terminal_floor);
-    require(terminal_speed_floor_cap(20, 7, 12, 40, 40, -.15, .15) == 12);
-    require(terminal_speed_floor_cap(20, 7, 12, 40, 40, -.16, .15) == 7);
-    require(terminal_speed_floor_cap(20, 7, 0, 40, 40, 0, .15) == 7);
-    require(terminal_speed_floor_cap(20, 15, 12, 40, 40, 0, .15) == 15);
-    for (double capped : {0.0, .5, 2.0, 7.0, 12.0, 15.0, 20.0}) {
-        require(terminal_speed_floor_cap(20, capped, 12, 300, 40, 0, .15) ==
-                std::max(capped, 12.0));
-        require(terminal_speed_floor_cap(20, capped, 0, 300, 40, 0, .15) == capped);
-    }
-    for (double invalid : {std::numeric_limits<double>::infinity(),
-                           std::numeric_limits<double>::quiet_NaN()}) {
-        for (int index = 0; index < 7; ++index) {
-            double inputs[] = {20, 2, 12, 80, 40, .01, .15};
-            inputs[index] = invalid;
-            bool rejected = false;
-            try {
-                terminal_speed_floor_cap(inputs[0], inputs[1], inputs[2], inputs[3],
-                                         inputs[4], inputs[5], inputs[6]);
-            } catch (const std::invalid_argument&) {
-                rejected = true;
-            }
-            require(rejected);
-        }
-    }
-    for (int index : {0, 1, 2, 3, 4, 6}) {
-        double inputs[] = {20, 2, 12, 80, 40, .01, .15};
-        inputs[index] = -1;
-        bool rejected = false;
-        try {
-            terminal_speed_floor_cap(inputs[0], inputs[1], inputs[2], inputs[3],
-                                     inputs[4], inputs[5], inputs[6]);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        require(rejected);
-    }
-    require(bounded_target_axial_speed(-1, -10, 3) == 0);
-    require(bounded_target_axial_speed(5, 30, 0) == 0);
-    bool invalid_speed_rejected = false;
-    try {
-        bounded_target_axial_speed(1, 1, -1);
-    } catch (const std::invalid_argument&) {
-        invalid_speed_rejected = true;
-    }
-    require(invalid_speed_rejected);
-    double terminal_min = terminal_vision_range_minimum(1e9, 12, 18);
-    require(terminal_min == 1e9);
-    terminal_min = terminal_vision_range_minimum(terminal_min, 20.5, 19);
-    require(terminal_min == 1e9); // Early scale reopening is not a terminal fly-through.
-    terminal_min = terminal_vision_range_minimum(terminal_min, 8, 120);
-    require(terminal_min == 8);
-    require(terminal_vision_range_minimum(terminal_min, 18, 160) == 8);
-    // The leso backend's anchor, where no width turns pixels into a range: the box must have grown by
-    // kTerminalBoxGrowth over the last second (a ratio of the target's own box)
+    // The fly-through detector's anchor, where no target width turns pixels into a range: the box
+    // must have grown by kTerminalBoxGrowth over the last second (a ratio of the target's own box)
     {
         const double nan = std::numeric_limits<double>::quiet_NaN();
         double grown_min = terminal_vision_range_grown(1e9, 14.7, 45, nan);      // no box remembered a second ago
@@ -126,29 +84,15 @@ int main()
         }
         for (double invalid : {std::numeric_limits<double>::infinity(), nan}) {
             for (int index = 0; index < 3; ++index) {
-                invalid_speed_rejected = false;
+                bool invalid_range_rejected = false;
                 try {
                     terminal_vision_range_grown(index == 0 ? invalid : 1e9, index == 1 ? invalid : 12,
                                                 index == 2 ? invalid : 20, 10);
                 } catch (const std::invalid_argument&) {
-                    invalid_speed_rejected = true;
+                    invalid_range_rejected = true;
                 }
-                require(invalid_speed_rejected);
+                require(invalid_range_rejected);
             }
-        }
-    }
-    for (double invalid : {std::numeric_limits<double>::infinity(),
-                           std::numeric_limits<double>::quiet_NaN()}) {
-        for (int index = 0; index < 3; ++index) {
-            invalid_speed_rejected = false;
-            try {
-                bounded_target_axial_speed(index == 0 ? invalid : 1,
-                                           index == 1 ? invalid : -1,
-                                           index == 2 ? invalid : 3);
-            } catch (const std::invalid_argument&) {
-                invalid_speed_rejected = true;
-            }
-            require(invalid_speed_rejected);
         }
     }
     require(braking_speed_limit(0, 6, .4) == 0);
@@ -325,32 +269,7 @@ int main()
     }
     require(std::isfinite(axial_speed_for_arrival(8, 16, -1e-9, 1.15)) == false);
 
-    // Image-speed cap given per metre of range -> the per-pixel gain for a camera and a target
-    // (gain = slope * focal * width): one tuning for any camera and target.
-    require(image_speed_gain_px(2.0, 1000.0, 0.5) == 1000.0);
-    require(image_speed_gain_px(0.0 + 1.0, 50.0, 2.0) == 100.0);
-    const double focal_sim = (1536.0 / 2.0) / std::tan(72.0 * M_PI / 360.0);
-    const double slope = 2000.0 / (focal_sim * 1.3);
-    // the AirSim calibration comes back bit-exactly on the simulator camera for its balloon...
-    require(image_speed_gain_px(slope, focal_sim, 1.3) == 2000.0);
-    // ...and the same cap at the same distance on another camera for another target
-    const double focal_real = (1920.0 / 2.0) / std::tan(71.51 * M_PI / 360.0);
-    const double gain_real = image_speed_gain_px(slope, focal_real, 0.8);
-    require(std::abs(gain_real / (focal_real * 0.8) - slope) < 1e-12);
-    require(std::abs(gain_real - 1552.38) < 0.01);
-    for (int bad = 0; bad < 6; ++bad) {  // zero / negative / non-finite inputs reject
-        bool rejected = false;
-        try {
-            image_speed_gain_px(bad == 0 ? 0.0 : (bad == 1 ? -1.0 : (bad == 2 ? std::numeric_limits<double>::quiet_NaN() : 1.0)),
-                                 bad == 3 ? 0.0 : (bad == 4 ? std::numeric_limits<double>::infinity() : 100.0),
-                                 bad == 5 ? 0.0 : 1.0);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        require(rejected);
-    }
-
-    // The leso backend's scale-free range (2026-12-21): ownship closing speed / expansion, only
+    // The scale-free range (2026-12-21): ownship closing speed / expansion, only
     // with a positive finite expansion and a closing speed of at least the floor; the floor
     // itself is included, vc_min 0 admits every positive speed.
     {
@@ -382,32 +301,65 @@ int main()
         }
         require(rejected);
     }
-    // The terminal speed floor's law with the caller's notion of "observable" (the leso backend
-    // hands the scale-free range gate, the pixel wrapper the box width): same law as the wrapper.
+    // The terminal speed floor's law with the caller's notion of "observable" (the controller
+    // hands the scale-free range gate): floored when observable and the LOS rate is stable, the
+    // capped speed otherwise, and never above the cruise speed.
     {
-        require(terminal_speed_floor_cap_observable(20, 7, 12, true, 0, .15) == 12);
-        require(terminal_speed_floor_cap_observable(20, 7, 12, false, 0, .15) == 7);
-        require(terminal_speed_floor_cap_observable(20, 7, 12, true, .16, .15) == 7);
-        require(terminal_speed_floor_cap_observable(20, 15, 12, true, 0, .15) == 15);
-        require(terminal_speed_floor_cap_observable(20, 15, 12, true, 0, .15) == 15);
-        require(terminal_speed_floor_cap_observable(2, 1.5, 3, true, .02, .05) == 2);
-        require(terminal_speed_floor_cap_observable(20, 7, 0, true, 0, .15) == 7);
-        require(terminal_speed_floor_cap_observable(20, 7, 12, false, 50, .15) == 7);   // shut gate: the LOS rate is not read
-        for (double capped : {0.0, .5, 2.0, 7.0, 12.0, 15.0, 20.0})
-            require(terminal_speed_floor_cap_observable(20, capped, 12, true, 0, .15) == std::max(capped, 12.0));
+        require(terminal_speed_floor_cap(20, 7, 12, true, 0, .15) == 12);
+        require(terminal_speed_floor_cap(20, 7, 12, false, 0, .15) == 7);
+        require(terminal_speed_floor_cap(20, 7, 12, true, .16, .15) == 7);
+        require(terminal_speed_floor_cap(20, 7, 12, true, -.15, .15) == 12);   // the LOS rate by its magnitude
+        require(terminal_speed_floor_cap(20, 7, 12, true, -.16, .15) == 7);
+        require(terminal_speed_floor_cap(20, 7, 12, true, -.01, .15) == 12);
+        require(terminal_speed_floor_cap(20, 15, 12, true, 0, .15) == 15);
+        require(terminal_speed_floor_cap(20, 15, 12, true, 0, .15) == 15);
+        require(terminal_speed_floor_cap(2, 1.5, 3, true, .02, .05) == 2);
+        require(terminal_speed_floor_cap(20, 7, 0, true, 0, .15) == 7);
+        require(terminal_speed_floor_cap(20, 7, 12, false, 50, .15) == 7);   // shut gate: the LOS rate is not read
+        for (double capped : {0.0, .5, 2.0, 7.0, 12.0, 15.0, 20.0}) {
+            require(terminal_speed_floor_cap(20, capped, 12, true, 0, .15) == std::max(capped, 12.0));
+            require(terminal_speed_floor_cap(20, capped, 0, true, 0, .15) == capped);
+        }
         bool rejected = false;
         try {
-            terminal_speed_floor_cap_observable(20, 2, 12, true, std::numeric_limits<double>::quiet_NaN(), .15);
+            terminal_speed_floor_cap(20, 2, 12, true, std::numeric_limits<double>::quiet_NaN(), .15);
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
         require(rejected);
         rejected = false;
         try {
-            terminal_speed_floor_cap_observable(20, 2, 12, true, 0, -.15);
+            terminal_speed_floor_cap(20, 2, 12, true, 0, -.15);
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
         require(rejected);
+        // every non-finite argument rejects (the observable flag excepted), and so does a negative
+        // speed, floor or threshold; a negative LOS rate is a rate
+        for (double invalid : {std::numeric_limits<double>::infinity(),
+                               std::numeric_limits<double>::quiet_NaN()}) {
+            for (int index : {0, 1, 2, 4, 5}) {
+                double inputs[] = {20, 2, 12, 0, .01, .15};
+                inputs[index] = invalid;
+                rejected = false;
+                try {
+                    terminal_speed_floor_cap(inputs[0], inputs[1], inputs[2], true, inputs[4], inputs[5]);
+                } catch (const std::invalid_argument&) {
+                    rejected = true;
+                }
+                require(rejected);
+            }
+        }
+        for (int index : {0, 1, 2, 5}) {
+            double inputs[] = {20, 2, 12, 0, .01, .15};
+            inputs[index] = -1;
+            rejected = false;
+            try {
+                terminal_speed_floor_cap(inputs[0], inputs[1], inputs[2], true, inputs[4], inputs[5]);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected);
+        }
     }
 }
