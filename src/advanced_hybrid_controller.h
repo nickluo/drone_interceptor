@@ -54,6 +54,31 @@ inline Eigen::Vector3d tiltChannelRates(const Eigen::Matrix3d& R_b2n, const Eige
                            clamp(omega_body.z(), -max_rate, max_rate));
 }
 
+// The rate at which a world-frame rotation `omega` turns the CAMERA's azimuth when the camera sits
+// on a pitch joint about the body's y axis `y_b` whose servo holds the camera's world elevation
+// (the bridge's MISSION loop, the simulator's plant): the camera axis is not fixed in the body,
+// it turns with the joint at the rate w_s that keeps the elevation, so
+//     az_dot = (w.z - (w.c) c.z + w_s y_b.z) / |c_h|^2 ,  w_s = -(w x c).z / (y_b x c).z ,
+// regularised where the joint has little authority (the 0.04). The algebra is exact for the
+// joint rate it is given; the regularised joint rate is authority^2/(authority^2 + 0.04) of the
+// one that holds the elevation, so with the body banked (y_b.z != 0: the joint's share of the
+// azimuth rate is not zero) the formula reads low - up to about 10 % of the total where
+// |y_b x c|.z is around 0.75, far more within a few degrees of the thrust axis; nothing at
+// level flight, where that share vanishes. On recordings it fits the measured camera azimuth
+// rate with a correlation of 0.89-0.96; controller_camera_hold_test measures the
+// regularisation's cost against the exact joint rate. `c_w` is the camera axis in the world,
+// `c_hor2` the squared cosine of its elevation. This is the arithmetic of the launch quarantine's roll compensation in
+// compute_control (yaw_roll_comp), kept as a second copy so that those lines stay verbatim;
+// controller_camera_hold_test pins the two equal, bit for bit.
+inline double cameraAzimuthRate(const Eigen::Vector3d& omega_world, const Eigen::Vector3d& c_w,
+                                const Eigen::Vector3d& y_b, double c_hor2, double max_rate)
+{
+    const double authority = y_b.cross(c_w)(2);
+    const double w_s = clamp(-omega_world.cross(c_w)(2) * authority / (authority * authority + 0.04),
+                             -3.0 * max_rate, 3.0 * max_rate);
+    return (omega_world(2) - omega_world.dot(c_w) * c_w(2) + w_s * y_b(2)) / c_hor2;
+}
+
 // Camera boresight azimuth in the world frame. Prefers the actual gimbal pose (R_c2n:
 // camera->world rotation; boresight = camera +Z) — non-singular at any body pitch, since the
 // semi-strapdown pitch gimbal keeps the boresight near horizontal. Without a gimbal, falls back
@@ -451,6 +476,45 @@ public:
     // 2-5 deg bearing error at activation grew into a 38-46 deg boresight swing and 57-61
     // deg of bank; the 24 hits never exceeded 8 deg/s of yaw command).
     double max_yaw_rate_ = 0.0;
+    // Camera-azimuth hold once the observer is active (2026-12-29): the launch quarantine's roll
+    // compensation for the rest of a mission. The camera sits on a pitch joint, so the body
+    // carries its azimuth: the tilt channel's own rotation - a bank, a pitch-over with bank on -
+    // swings the camera azimuth at s = lambda_dot_c(omega_tilt) (cameraAzimuthRate above), the
+    // tracker's box lags that image motion, and the lagging bearing reaches the observer as a
+    // false LOS rate (AirSim 2026-12-17, 10 m at 6 m/s: 0.5-2 rad/s against a truth under 0.2;
+    // bank reversals at 180-300 deg/s). In the user scenario of 2026-12-29 the camera stayed
+    // within 3 deg of the balloon through the quarantine while the heading swung at 48 deg/s, and
+    // was 10-28 deg off in azimuth from the first tick after, where the compensation ends: the
+    // lateral manoeuvre keeps dragging the camera azimuth back at about 1 rad/s while the heading
+    // loop sits on its 0.15 rad/s rail.
+    // The hold turns the body against s, within its own budget, by two rotations.
+    //  - About the THRUST AXIS (yaw_hold_twist_frac of the swing, first): it never moves the
+    //    thrust axis. The camera follows it at g = lambda_dot_c(b3) = cos(eps) / cos(eps - theta)
+    //    at zero bank (eps the camera's elevation above the nose) - 0.45-0.92 over the acceptance
+    //    flight of 2026-12-29, 0 and of changing sign with the camera on the axis - so the rate is
+    //    s / g, Tikhonov-regularised in g (g0 = 0.25) so that it goes to nothing where the camera
+    //    nears the axis; it rolls the image at k x (b3 . c).
+    //  - About the WORLD VERTICAL (what is left): 1:1 on the camera azimuth at any attitude short
+    //    of the zenith, the elevation unchanged - but it turns the thrust vector's azimuth 1:1 as
+    //    well, so with the camera near the thrust axis it holds the camera by holding the thrust
+    //    vector, and the lateral law pays (AirSim 2026-12-29, 8 interleaved pairs on the
+    //    acceptance geometry: the camera 0.7 deg closer, the pre-strike miss 0.20 m wider,
+    //    p = 0.05). Its budget is (1 - frac) x budget, and it only acts while it can cancel: in
+    //    full up to the budget, letting a larger swing go linearly to nothing at three times it.
+    //    A hard clamp fought the swing it could not cancel and made it worse (the camera 24 deg
+    //    off against 12.5 in the terminal phase, the miss 0.70-0.98 m against 0.55).
+    // With the fraction 1 the whole hold is the thrust-axis rotation and the thrust axis is left
+    // alone; with 0 it is the quarantine's form with the let-go.
+    double yaw_hold_rate_max_ = 0.0;    // rad/s, the hold's budget (the thrust-axis rate's clamp; the world-vertical rate's before the fraction); 0 = off
+    double yaw_hold_twist_frac_ = 0.0;  // 0..1, the share of the swing put on the rotation about the thrust axis; the world-vertical part's budget is (1 - this) x budget
+    // Slew cap on the LATERAL tilt reference once the observer is active (rad/s; 0 = max_att_rate
+    // alone): launch.lateral_rate_max for the rest of the mission. At zero bank the camera azimuth
+    // swings at tan(camera elevation) x the lateral slew, so bounding the reference's rate bounds
+    // the image motion the tracker has to follow; the forward reference keeps the common governor.
+    // Not flyable at 0.5 rad/s in the turning geometries (the closed-loop bench: the 10 m orbit at
+    // 6 m/s 40 m short with the camera 52-158 deg off) - it takes the bank reversal the terminal
+    // phase needs; inert in the acceptance geometry.
+    double lateral_rate_max_ = 0.0;
     // Diagnostics of the last compute_control() call (published by the node).
     struct LastDebug {
         double a_fwd = 0.0;         // m/s^2, axial command after the caps and the jerk limit
@@ -464,6 +528,13 @@ public:
         double a_along = 0.0;       // m/s^2, the elevation command's along-LOS part (LesoInput.el_along_los)
         double a_z = 0.0;           // m/s^2, vertical command after the slew and the FOV override, before the boost
         double a_z_final = 0.0;     // m/s^2, the vertical command the thrust is built from (after the boost)
+        // The camera-azimuth hold (controller.yaw_hold_rate_max) and the lateral slew cap of the tick
+        double yaw_hold_swing = 0.0;   // rad/s, the camera azimuth rate the tilt channel's rotation imparts (NaN when the hold cannot act)
+        double yaw_hold_sens = 0.0;    // the camera azimuth's sensitivity to a rotation about the thrust axis, rad/s per rad/s
+        double yaw_hold_twist = 0.0;   // rad/s, the hold's part about the thrust axis (after the fade)
+        double yaw_hold_world = 0.0;   // rad/s, the hold's part about the world vertical (after the fade)
+        double yaw_hold_fade = 0.0;    // the zenith fade of the hold (0 when it is off)
+        double lateral_rate = 0.0;     // rad/s, the lateral reference's slew cap in force on the tick
     };
     LastDebug last_debug_;
     // Terminal authority (maneuvering-target tracking): relax the roll clamp inside terminal_tilt_range_.
@@ -661,6 +732,25 @@ public:
         if (!std::isfinite(v) || v < 0.0)
             throw std::invalid_argument("launch yaw rate must be finite and nonnegative");
         launch_yaw_rate_max_ = v;
+    }
+    // The camera-azimuth hold's budget once the observer is active (rad/s, on the world-vertical
+    // rate as set_launch_yaw_rate_max is); 0 = off, the law as before.
+    void set_yaw_hold_rate_max(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("yaw hold rate must be finite and nonnegative");
+        yaw_hold_rate_max_ = v;
+    }
+    // The share of the hold put on a rotation about the thrust axis first (0..1, clamped).
+    void set_yaw_hold_twist_frac(double v) {
+        if (!std::isfinite(v))
+            throw std::invalid_argument("yaw hold twist fraction must be finite");
+        yaw_hold_twist_frac_ = clamp(v, 0.0, 1.0);
+    }
+    // The lateral tilt reference's slew cap once the observer is active (rad/s); 0 = max_att_rate alone.
+    void set_lateral_rate_max(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("lateral rate must be finite and nonnegative");
+        lateral_rate_max_ = v;
     }
     void set_g(double g_val) { g = g_val; }
     void set_gimbal(bool has_gimbal) {
@@ -1706,6 +1796,7 @@ public:
         // +-max_body_rate saturation and drives the roll limit-cycle at high v_des. Mirrors the
         // axial_jerk_max_ slew limit above; uses dedicated state because the axial block already
         // overwrote last_t_/has_last_ for this cycle. Does NOT change steady-state authority.
+        last_debug_.lateral_rate = max_att_rate_;   // the cap in force unless the block below tightens it
         if (has_last_att_) {
             const double dt = t - last_att_t_;
             if (dt > 0.0 && dt < 1.0) {
@@ -1716,8 +1807,12 @@ public:
                 // the lateral tilt's rate is the camera azimuth's, and the tracker's box lags
                 // that image motion into the quarantine law. The forward tilt keeps the common
                 // governor: the launch's pitch-over is not held back.
-                const double lateral_rate = (launch_quarantine && launch_lateral_rate_max_ > 0.0)
+                double lateral_rate = (launch_quarantine && launch_lateral_rate_max_ > 0.0)
                                                 ? std::min(max_att_rate_, launch_lateral_rate_max_) : max_att_rate_;
+                // ... and from the observer's activation on, controller.lateral_rate_max (0 = none)
+                if (leso.active && lateral_rate_max_ > 0.0)
+                    lateral_rate = std::min(lateral_rate, lateral_rate_max_);
+                last_debug_.lateral_rate = lateral_rate;
                 const double max_dtilt_l = lateral_rate * dt;
                 tilt_left = clamp(tilt_left, last_tilt_left_ - max_dtilt_l, last_tilt_left_ + max_dtilt_l);
             }
@@ -1750,6 +1845,13 @@ public:
         const double crn = cr.norm();
         Eigen::Vector3d omega_world = Eigen::Vector3d::Zero();
         double yaw_roll_comp = 0.0;   // rad/s about the world vertical, against the tilt channel's swing of the camera
+        // The camera-azimuth hold's diagnostics of THIS tick, cleared first: the boost's hold and
+        // the hold-off law leave them here (the struct is not reset between missions)
+        last_debug_.yaw_hold_swing = std::numeric_limits<double>::quiet_NaN();
+        last_debug_.yaw_hold_sens = 0.0;
+        last_debug_.yaw_hold_twist = 0.0;
+        last_debug_.yaw_hold_world = 0.0;
+        last_debug_.yaw_hold_fade = 0.0;
         if (launch_hold) {
             // Ground-launch boost with the attitude held: the rate command is the rotation from
             // the measured attitude back to the launch attitude, as a rotation vector in the
@@ -1824,6 +1926,69 @@ public:
                     yaw_roll_comp = -fade * (omega_world(2) - omega_world.dot(c_w) * c_w(2) + w_s * y_b(2)) / c_hor2;
                 }
             }
+            // Camera-azimuth hold from the observer's activation on (controller.yaw_hold_rate_max;
+            // 0 = off): the quantity the quarantine block above computes - the camera azimuth rate
+            // the tilt channel's own rotation imparts through the pitch joint, read here from
+            // omega_world before any heading term enters it - carried over the rest of the
+            // mission. It is NOT added to omega_world(2): the hold joins the body rates at the
+            // return, after the heading error law has taken its rail, so the error law keeps the
+            // authority it had (the body-z rail max_yaw_rate alone) and the budget is the hold's.
+            // The input is the COMMANDED tilt rotation, not the gyro: the swing and the hold pass
+            // through the same rate loop, so a command-domain feed-forward is in phase with the
+            // motion it cancels; a measured one would land one rate-loop time constant late and
+            // carry the heading channel's own rotation. The camera axis is the newest gimbal
+            // sample - the heading error's own reference, so the two share one epoch - and the
+            // hold fades out towards the zenith as the quarantine's does.
+            if (leso.active && yaw_hold_rate_max_ > 0.0 && std::isfinite(boresight_el_meas) &&
+                omega_world.allFinite()) {
+                const double c_hor2 = std::cos(boresight_el_meas) * std::cos(boresight_el_meas);
+                const double fade = clamp((c_hor2 - 0.1) / 0.1, 0.0, 1.0);
+                last_debug_.yaw_hold_fade = fade;
+                if (fade > 0.0) {
+                    const double c_hor = std::cos(boresight_el_meas);
+                    const Eigen::Vector3d c_w(std::cos(az_bore) * c_hor, std::sin(az_bore) * c_hor,
+                                              std::sin(boresight_el_meas));
+                    const Eigen::Vector3d y_b = R_b2n.col(1);
+                    const double swing = cameraAzimuthRate(omega_world, c_w, y_b, c_hor2, max_body_rate_);
+                    // the camera azimuth's sensitivity to a rotation about the thrust axis (0 = none asked)
+                    double sens = 0.0;
+                    if (yaw_hold_twist_frac_ > 0.0)
+                        sens = cameraAzimuthRate(z_meas, c_w, y_b, c_hor2, max_body_rate_);
+                    // The thrust-axis part: -frac x swing / sens, Tikhonov-regularised with g0 = 0.25
+                    // (0.0625 = g0^2): -swing/sens where |sens| >> g0, to 0 smoothly as sens -> 0,
+                    // never beyond |swing| / (2 g0), continuous where sens changes its sign (the
+                    // camera crossing the thrust axis) - a hard floor on |sens| would step it there,
+                    // twice in every launcher engagement.
+                    const double twist = clamp(-yaw_hold_twist_frac_ * swing * sens / (sens * sens + 0.0625),
+                                               -yaw_hold_rate_max_, yaw_hold_rate_max_) * fade;
+                    // The world-vertical part: what the thrust-axis part left of the swing, within
+                    // a budget of its own - (1 - fraction) x budget, so the fraction 1 leaves the
+                    // thrust axis alone entirely - and only while it can cancel: in full up to that
+                    // budget (with the fraction 0 that is -fade x swing for |swing| <= budget: the
+                    // quarantine's form), let go linearly beyond it, nothing from three times it. A
+                    // swing the budget cannot cancel is one the tilt channel is making on purpose -
+                    // a bank reversal, the terminal manoeuvre - and a world-vertical rotation that
+                    // fails to cancel it still turns the thrust vector's azimuth with it: the lateral
+                    // law sees the error, commands more, and the swing grows (AirSim 2026-12-29,
+                    // budget 0.6 with a hard clamp on the acceptance geometry: the camera 0.8-4 deg
+                    // off mid-course against 5-11 without the hold, but 24 deg against 12.5 in the
+                    // last 0.6 s, where the swing ran at 2-3 rad/s, and the pre-strike miss 0.70 and
+                    // 0.98 m against 0.55 and 0.36-0.39).
+                    const double resid = swing + twist * sens;
+                    const double world_budget = (1.0 - yaw_hold_twist_frac_) * yaw_hold_rate_max_;
+                    const double mag = std::abs(resid);
+                    double world = 0.0;
+                    if (mag <= world_budget)
+                        world = -resid;
+                    else if (mag < 3.0 * world_budget)
+                        world = -(resid / mag) * world_budget * (3.0 * world_budget - mag) / (2.0 * world_budget);
+                    world *= fade;
+                    last_debug_.yaw_hold_swing = swing;
+                    last_debug_.yaw_hold_sens = sens;
+                    last_debug_.yaw_hold_twist = twist;
+                    last_debug_.yaw_hold_world = world;
+                }
+            }
             // The heading channel keeps its own law and its own budget (max_yaw_rate, on the
             // boresight-relative error); in a ground launch's quarantine the roll compensation is
             // added on top within launch.yaw_rate_max. The launch's budget is the
@@ -1877,9 +2042,25 @@ public:
         double yaw_lim = (max_yaw_rate_ > 0.0 && !launch_hold) ? std::min(max_body_rate_, max_yaw_rate_) : max_body_rate_;
         if (launch_quarantine && launch_yaw_rate_max_ > 0.0 && !launch_hold)
             yaw_lim = std::min(max_body_rate_, launch_yaw_rate_max_ + yaw_lim);   // ...plus the compensation's
-        return {throttle,
-                clamp(omega_body(0), -max_body_rate_, max_body_rate_),
-                clamp(omega_body(1), -max_body_rate_, max_body_rate_),
-                clamp(omega_body(2), -yaw_lim, yaw_lim)};
+        Eigen::Vector3d rates(clamp(omega_body(0), -max_body_rate_, max_body_rate_),
+                              clamp(omega_body(1), -max_body_rate_, max_body_rate_),
+                              clamp(omega_body(2), -yaw_lim, yaw_lim));
+        // The camera-azimuth hold's part joins here, after the error law has taken its rail: its
+        // world-vertical rate as a world rotation mapped into the body (R^T of e_z x rate - the same
+        // mapping every heading term gets); its thrust-axis part is what it is in the body, a
+        // rotation about the body's own z (R^T b3 = e_zB). Added as the world vector b3 x rate it
+        // would be read as body rates: a pitch-like turn of rate x sin(tilt) about the heading that
+        // moves the thrust axis (found by controller_camera_hold_test, 2026-12-29). The body-z rail
+        // grows by the hold's budget alone; roll and pitch keep max_body_rate.
+        if (!std::isnan(last_debug_.yaw_hold_swing)) {
+            const Eigen::Vector3d extra = R_b2n.transpose() * (Eigen::Vector3d::UnitZ() * last_debug_.yaw_hold_world)
+                                        + Eigen::Vector3d::UnitZ() * last_debug_.yaw_hold_twist;
+            rates += extra;
+            const double yaw_lim_hold = std::min(max_body_rate_, yaw_lim + yaw_hold_rate_max_);
+            rates = Eigen::Vector3d(clamp(rates(0), -max_body_rate_, max_body_rate_),
+                                    clamp(rates(1), -max_body_rate_, max_body_rate_),
+                                    clamp(rates(2), -yaw_lim_hold, yaw_lim_hold));
+        }
+        return {throttle, rates(0), rates(1), rates(2)};
     }
 };

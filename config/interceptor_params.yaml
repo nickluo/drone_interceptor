@@ -72,6 +72,8 @@ interceptor_node:
       # bool trigger of the ROS2 simulation harness (a Header MISSION/OFF comes on mission_launch)
       mission: "/fpv/mission_start"
       control: "/fpv/control_command"  # quadrotor_msgs/ControlCommand, the node's output
+      # quadrotor_msgs/GimbalCommand, the MISSION gimbal rate apm_bridge executes (gimbal.command_enable)
+      gimbal_command: "/fpv/gimbal_command"
       # bridge landed state (ON_GROUND / IN_AIR), read at mission start to detect a ground launch; absent or stale =
       # airborne
       extended_state: "/mavros/extended_state"
@@ -132,9 +134,6 @@ interceptor_node:
       # 51.28 with the 6 mm lens for the SC233HGS)
       fov_deg: 71.51
       # intrinsics: 9-element row-major K [fx 0 cx; 0 fy cy; 0 0 1], used directly and taking precedence over fov_deg.
-      # true: the camera-to-world orientation comes from the gimbal topic (a single-axis pitch gimbal); before the
-      # first message the launcher mount is used (optical axis along body +Z)
-      use_gimbal: true
 
     # Controller.
     controller:
@@ -174,15 +173,24 @@ interceptor_node:
       # end_deg. Simulator-validated only; 20/45 is the value validated on the real machine.
       a_lat_bank_start_deg: 45.0
       a_lat_bank_end_deg: 60.0
-      # Pitch-only gimbal MISSION window: nose-up (axial braking) is limited so the target stays
-      # gimbal_window_keep_frac of the vertical half-FOV inside the bottom edge of the image. 0 = off. Equals
-      # 90 - the bridge profile's gimbal.pitch_mission_max (45 for the real C20S profile); the two are changed
-      # together.
-      gimbal_window_min_deg: 45.0
-      gimbal_window_keep_frac: 0.5  # fraction of the FOV half-angle to keep the target within
       # rad/s, heading-rate limit: a bearing error becomes an image sweep on a pitch-only camera, and faster than
       # the tracker follows, the box lags and the heading loop runs away. 0 = off.
       max_yaw_rate: 0.15
+      # rad/s, camera-azimuth hold from the observer's activation on. The camera sits on a pitch joint, so the
+      # body carries its azimuth: the tilt channel's own rotation (a bank, a pitch-over with bank on) swings
+      # the camera azimuth and the tracker's box lags that image motion into a false line-of-sight rate. The
+      # hold turns the body against the swing within this budget; the heading error law keeps max_yaw_rate.
+      # 0 = off.
+      yaw_hold_rate_max: 0.0
+      # 0..1 (clamped), the share of the hold put on a rotation about the thrust axis, which never moves the thrust axis
+      # (the camera follows it only where it sits off the axis; the image rolls with it). What is left goes on
+      # a rotation about the world vertical, which turns the thrust vector's azimuth with the camera, within
+      # (1 - this) x yaw_hold_rate_max and only while it can cancel the swing. 0 = all on the world vertical
+      # (the launch quarantine's form); 1 = the thrust axis left alone.
+      yaw_hold_twist_frac: 0.0
+      # rad/s, slew cap on the lateral tilt reference from the observer's activation on; it bounds the camera
+      # azimuth swing at its source and slows the bank reversals. 0 = max_att_rate alone.
+      lateral_rate_max: 0.0
       # FOV keep-in-frame guard: an upper target below the boresight cannot override a ground-launch climb with
       # descent.
       enable_fov_clamp: true  # true: hard-clamp the pitch command to keep the target in the FOV
@@ -310,3 +318,30 @@ interceptor_node:
       # m, a closest approach within this counts as a hit, no re-attempt; 0 = always re-attempt
       reintercept_kill_range: 1.0
       reintercept_min_range: 15.0  # m, re-engage once the target is back beyond this standoff; 0 = immediately
+
+    # The camera on its single-axis pitch gimbal: whether the node follows the gimbal, the MISSION window
+    # the guidance keeps the target inside, and the MISSION pitch command this node sends the joint.
+    gimbal:
+      # true: the camera-to-world orientation comes from the gimbal topic (a single-axis pitch gimbal); before the
+      # first message the launcher mount is used (optical axis along body +Z)
+      use_gimbal: true
+      # MISSION window: nose-up (axial braking) is limited so the target stays gimbal_window_keep_frac of
+      # the vertical half-FOV inside the bottom edge of the image. 0 = off. Equals 90 - the bridge profile's
+      # gimbal.pitch_mission_max (45 for the real C20S profile); the two are changed together.
+      gimbal_window_min_deg: 45.0
+      gimbal_window_keep_frac: 0.5  # fraction of the FOV half-angle to keep the target within
+      # MISSION pitch law: in MISSION this node commands the pitch joint's rate - onto the plane's point
+      # nearest the sight line - and apm_bridge executes the command in place of its own line-of-sight law
+      # while it is valid and fresh (its gimbal.mission_command_from_interceptor). The command's clamp is the
+      # executor's own limit, apm_bridge gimbal.tracking_max_rate.
+      command_enable: true  # true: publish the joint rate on topics.gimbal_command during a mission
+      tracking_gain: 3.0  # 1/s, on the joint angle between the camera axis and that nearest point
+      # rad/s, the bound on tracking_gain x that angle: the camera motion towards the target, which the
+      # tracker must follow in the image (the feed-forwards are outside it); 15 deg/s
+      error_rate_max: 0.2617993877991494
+      # 0..1, feed-forward of the turn the body's commanded rotation gives the plane the camera can reach
+      # (the executor cancels the body's rotation about the joint axis itself); 0 = none
+      body_feedforward: 0.0
+      # true: no command before the observer is active (the bridge's own law then); false: the node's law from the
+      # first box, on the measured sight line
+      command_require_observer: false

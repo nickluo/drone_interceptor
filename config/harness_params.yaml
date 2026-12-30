@@ -171,6 +171,9 @@ interceptor_node:
       #               are validated, lens distortion is NOT modeled).
       fov_deg: 72.0
       # intrinsics: [1057.3, 0.0, 768.0, 0.0, 1057.3, 480.0, 0.0, 0.0, 1.0]
+
+    # The camera on its pitch gimbal
+    gimbal:
       # Semi-strapdown single-axis pitch gimbal: servo keeps the boresight near-horizontal in the
       # world frame regardless of body pitch (with servo lag). The ACTUAL camera-to-world orientation
       # q_C_W is published on /fpv/gimbal (sensor_msgs/Imu, orientation = camera->world quaternion) —
@@ -178,6 +181,17 @@ interceptor_node:
       # rebuilds R_b2c from q_C_W each frame. Before the first /fpv/gimbal message the initial
       # launcher mount is used (camera pitched -90 deg, optical axis along body +Z up).
       use_gimbal: true
+      # Pitch-only gimbal MISSION window (bridge gimbal.pitch_mission_max): on the window's
+      # lower bound the camera holds a direction only (90 - pitch_mission_max) above the body
+      # nose (20 deg for the C20S profile). Nose-up - axial braking - is then limited so the
+      # target stays at least gimbal_window_keep_frac of the vertical half-FOV inside the
+      # bottom edge of the image; higher targets make the limit vanish. 0 = off.
+      # 20 = the real C20S bridge profile (pitch_mission_max 70), the same value the
+      # AirSim LESO profile flies with (acceptance batches 2026-11-26: 21/24, no
+      # window-type failure). Enabled for real hardware on 2026-11-26 (user decision).
+      # The ROS harness loads this file too; it models the same controller limit.
+      gimbal_window_min_deg: 20.0
+      gimbal_window_keep_frac: 0.5
 
     # Controller parameters
     controller:
@@ -227,17 +241,6 @@ interceptor_node:
       # bank, zero above 45 deg — wings-level pursuit is unaffected, the loop cannot close.
       a_lat_bank_start_deg: 20.0
       a_lat_bank_end_deg: 45.0
-      # Pitch-only gimbal MISSION window (bridge gimbal.pitch_mission_max): on the window's
-      # lower bound the camera holds a direction only (90 - pitch_mission_max) above the body
-      # nose (20 deg for the C20S profile). Nose-up - axial braking - is then limited so the
-      # target stays at least gimbal_window_keep_frac of the vertical half-FOV inside the
-      # bottom edge of the image; higher targets make the limit vanish. 0 = off.
-      # 20 = the real C20S bridge profile (pitch_mission_max 70), the same value the
-      # AirSim LESO profile flies with (acceptance batches 2026-11-26: 21/24, no
-      # window-type failure). Enabled for real hardware on 2026-11-26 (user decision).
-      # The ROS harness loads this file too; it models the same controller limit.
-      gimbal_window_min_deg: 20.0
-      gimbal_window_keep_frac: 0.5
       # Heading-rate limit (rad/s): a bearing error becomes an image sweep on a pitch-only camera;
       # faster than the tracker follows, the box lags and the heading loop runs away. 0 = off.
       max_yaw_rate: 0.0

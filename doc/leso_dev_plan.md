@@ -1,12 +1,12 @@
 # LESO 视线导引研发实现与记录(Gyro-Decoupled LOS + 3rd-Order LESO)
 
-**状态**: P15 完成(2026-12-28/29):节点只保留 leso 导引。去宽度先验已提交(drone_interceptor `ed6b916`、`3ee66aa`);P11–P14 已提交(`0b11d36`、`e8f9f14`/`2d2f4bb`、`2f012bd`);P15(在私有副本里做)未提交。现行实现见 [leso.md](leso.md) 和本文 §0
-**日期**: 2026-11-16 创建;2026-12-24 对齐文档(§0 是现状与实现细节);2026-12-28 单后端化之后更新 §0
+**状态**: P17 已实现、未提交(2026-12-29):MISSION 的云台俯仰律搬进了节点(`src/gimbal_command.h`),apm_bridge 在指令有效且未过期时执行它;P17 完成时节点开关在剖面上是 false,行为与改动前相同。仿真两波(78 + 56 架,同实例交错)里图像行误差在每个场景都变小(中位:用户 1.88° → 1.42°、验收 0.97° → 0.71°);基线与 g3 在用户和验收全中(第 7 波用户 g6 10 / 12),撞前脱靶的配对差在 ±0.1 m 内;手持几何基线只有 1/6、1/8 命中,没有界时增益 6 把相机带偏(第 7 波),加界后 g3 2/8、g6 4/8、界关的 g3nb 0/8(第 8 波),界开对界关的脱靶 8 组里 6 组更小、2 组持平,机制没有量出来;终检之后的最终二进制另飞了一波确认(第 9 波)。P18 已实现、未提交(2026-12-30):按用户的决定主剖面默认开启云台指令(`gimbal.command_enable` 为 true,`topics.gimbal_command` 入表,键数 139 → 140;声明默认不变)。`gimbal.command_require_observer` 的 A/B(第 10 波,78 架)里,等观测器接管再发(ro1)对从第一帧框起就发(ro0)的命中是用户 10 对 9、验收 8 对 8、手持 4 对 1,都不显著,保持 false;悬停交接的三臂对照(第 12 波)里也没有收益。出货剖面对关掉(第 11 波):手持 10 组命中 5 对 4、都在 3 m 内的撞前脱靶 -0.06 m(5 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.699),卡扣与快速无锁各 4 组两臂全中;悬停交接 12 组命中 8 对 8、脱靶超过 3 m 的两臂各 4 架(跟踪器丢目标或重初始化到别的物体),头 3 s 的跟踪器事件 45 对 30(二项检验 p = 0.105);带指令的返航飞了 2 架(用户 returned、手持 returned)。主剖面就是真机剖面:真机带着指令飞之前,P17 列的真机门槛都还没有关。P19(2026-12-30,未提交):`camera.use_gimbal`、`controller.gimbal_window_min_deg`、`controller.gimbal_window_keep_frac` 三个参数移进 `gimbal:` 组(`gimbal.use_gimbal`、`gimbal.gimbal_window_min_deg`、`gimbal.gimbal_window_keep_frac`;叶名、声明默认、取值都没变),旧名节点不再声明、带了也不出声地被忽略。 见 [gimbal_command_implementation.md](gimbal_command_implementation.md) 和本文 P17、P18、P19。P16 已实现、未提交(2026-12-29):按 [so3_decoupled_control_spec.md](so3_decoupled_control_spec.md) 做了规范对照,实现了可选的相机方位保持(三个 `controller.yaw_hold_*` / `lateral_rate_max` 参数,剖面里都是 0,原律逐位不变);仿真里指向误差降 40–60%,命中与撞前脱靶没有改善,剖面不改。见 [so3_decoupled_implementation.md](so3_decoupled_implementation.md) 和本文 P16。P15 完成(2026-12-28/29):节点只保留 leso 导引。去宽度先验已提交(drone_interceptor `ed6b916`、`3ee66aa`);P11–P14 已提交(`0b11d36`、`e8f9f14`/`2d2f4bb`、`2f012bd`);P15(在私有副本里做)未提交。现行实现见 [leso.md](leso.md) 和本文 §0
+**日期**: 2026-11-16 创建;2026-12-24 对齐文档(§0 是现状与实现细节);2026-12-28 单后端化之后更新 §0;2026-12-29 P16 之后更新 §0.2、§0.5–§0.7 并加 P16;同日 P17 之后更新 §0.2、§0.4.7、§0.5–§0.7(行号重取)并加 P17;2026-12-30 P18 之后更新 §0.2、§0.4.7、§0.5、§0.6 并加 P18;同日 P19 之后更新 §0.2、§0.4、§0.5、§0.6、§0.7 并加 P19;同日 P19 之后更新 §0.2、§0.4、§0.5、§0.6、§0.7 并加 P19
 **输入**: [leso.md](leso.md)(需求、原理与实现方案)+ 现有 relative IMM-UKF 栈全部源码勘察
 
 ---
 
-## 0. 现状(2026-12-28)
+## 0. 现状(2026-12-30)
 
 ### 0.1 怎么读这份文档
 
@@ -14,9 +14,9 @@
 
 - §0 是现状:§0.2 各阶段的日期和状态;§0.3 原计划与现行实现的对照;§0.4 现行实现的逐项细节;§0.5 参数全表;§0.6 测试与验证;§0.7 代码索引;§0.8 文档之外已清理和仍留着的。
 - §1–§5 是 2026-11-16 创建、11-19 闭环的计划,原文保留,其中有 11-30 和 12-14 的就地更新。已经不是现行设计的条目旁边有带日期的旁注。
-- §3–§5 之间和 §5 之后是按日期的研发记录(P1 结果 … P15),后面的条目取代前面的。各段里写的“未提交”是当时的状态,现在的提交状态以 `git log` 为准。
+- §3–§5 之间和 §5 之后是按日期的研发记录(P1 结果 … P17),后面的条目取代前面的。各段里写的“未提交”是当时的状态,现在的提交状态以 `git log` 为准。P16 的规范对照、实现与验证单独成文([so3_decoupled_implementation.md](so3_decoupled_implementation.md)),本文的 P16 只留摘要;P17(MISSION 云台指令)同样单独成文([gimbal_command_implementation.md](gimbal_command_implementation.md)),本文只留摘要。
 - P14 及更早的条目里的名字是当时的(2026-12-28 改名,见 P15):`interceptor_node_relative_imm_ukf` 现在是 `interceptor_node`(`src/interceptor_node.{h,cpp}`),`launch_relative_imm_ukf.py` 是 `launch/launch_interceptor.py`,`config/relative_imm_ukf_params.yaml` 是 `config/interceptor_params.yaml`(yaml 键 `interceptor_node:`),`test/relative_imm_ukf_topics_test.py` 是 `test/interceptor_topics_test.py`;`guidance.backend` 开关、`imm_ukf` 后端、relative IMM-UKF 估计器(`src/relative_imm_ukf.h`)和旧的尺寸 Kalman 滤波(`EtaFilter`,`leso.eta_estimator`)已不存在。
-- 代码行号对应 2026-12-28 单后端化之后的工作树(P15);参数值取自 `config/interceptor_params.yaml`,真机与仿真共用这一份。
+- 代码行号对应 2026-12-29 P17 之后的工作树(P15 已提交,P16、P17 未提交);参数值取自 `config/interceptor_params.yaml`,真机与仿真共用这一份。
 
 ### 0.2 分阶段与状态
 
@@ -40,6 +40,10 @@
 | P13 推力轴阻力前馈、期望速度 30、判定误记的修正 | 2026-12-25 | `controller.axis_drag_coeff`(任务脚本写仿真器的 0.0396);验收/手近期望速度 30;任务脚本与批次脚本的命中判定;话题测试补 `/fpv/attitude_increment` | 完成,已提交 `e8f9f14`、`2d2f4bb` | P13 |
 | P14 仿真器桨盘面积公式与真机阻力系数 | 2026-12-28 | cosys_airsim 按上游形式修正、有效系数保留;真机 `controller.axis_drag_coeff` 按几何算下界,用户定为 0.028 | 完成,已提交 `2f012bd` | P14 |
 | P15 单后端化 | 2026-12-28/29 | 删除 `imm_ukf` 后端、relative IMM-UKF 估计器、旧尺寸 Kalman 滤波和只供它们读的 41 个节点声明参数(三份剖面另去掉两个节点本就不声明的旧键);节点、launch、剖面改名;闭环金表 `guidance_chain_test` 与 10,003 架差分模糊证明观测器栈与控制器逐位不变(节点侧唯一的行为改动:尺度无关距离为 0 时不再交给控制器) | 完成,未提交;AirSim 六场景批的数字见该条;缩减后的雷达中段不再完成再拦截,只在 ROS harness 上跑过 | P15 |
+| P16 规范对照与相机方位保持 | 2026-12-29 | 按半捷联 SO(3) 几何解耦规范逐条对照(规范的坐标与代数自洽,主体已实现;以机体偏航为基准的 `λ_az`、全姿态 `e_R` 的扭转项、1.5 rad/s 偏航预算不适用);实现观测器接管后的相机方位保持 `controller.yaw_hold_rate_max`、`yaw_hold_twist_frac`、`lateral_rate_max`(默认 0);新增 4 个测试与一个静态用例 | 实现与测试完成,未提交;剖面不改:仿真里指向误差降 40–60%,命中与撞前脱靶没有改善,而且依赖偏航速率环跟上 1 rad/s | [so3_decoupled_implementation.md](so3_decoupled_implementation.md)、P16 |
+| P17 MISSION 云台指令搬进节点 | 2026-12-29 | 用户指令:MISSION 的云台控制在 drone_interceptor 里实现,apm_bridge 接收并执行。`src/gimbal_command.h`(相机轴到“视线在关节平面上的投影”的关节角 + 视线、机体两项前馈 → 关节速率)、`quadrotor_msgs/msg/GimbalCommand`、节点参数 `gimbal.command_enable` 等四个与 `topics.gimbal_command`、桥的执行器 `stepMission` 与两个参数;规范的 §4.1(相机世界仰角)经三份批评否掉。新增 `gimbal_command_test`、静态用例、话题与启动用例、桥包的 `gimbal_external_command_test`,三个既有测试加例;终审之后:误差项的界 `gimbal.error_rate_max`(15 deg/s,跟踪器跟不上更快的画面运动)、有效性只读最后一帧带框的时间、相机位姿 0.1 s 的年龄门、桥的回调拒收负数秒时间戳、切换日志写原因 | 实现与测试完成,未提交;P17 完成时剖面不改(开关 false),2026-12-30 起默认开启(P18)。真云台台架全部通过;仿真两波(78 + 56 架,同实例交错)里图像行误差在每个场景都变小(中位:用户 1.88° → 1.42°、验收 0.97° → 0.71°);基线与 g3 在用户和验收全中(第 7 波用户 g6 10 / 12),撞前脱靶的配对差在 ±0.1 m 内;手持几何基线只有 1/6、1/8 命中,没有界时增益 6 把相机带偏(第 7 波),加界后 g3 2/8、g6 4/8、界关的 g3nb 0/8(第 8 波),界开对界关的脱靶 8 组里 6 组更小、2 组持平,机制没有量出来;终检之后的最终二进制另飞了一波确认(第 9 波)。 | [gimbal_command_implementation.md](gimbal_command_implementation.md)、P17 |
+| P18 云台指令默认开启与 `command_require_observer` 的 A/B | 2026-12-30 | 用户指令:默认开启 `gimbal.command_enable`,`command_require_observer` 做 A/B 后定默认。主剖面的开关改成 true、`topics.gimbal_command` 入表(声明默认不变);判据先于结果写定,三个交错波共 148 架:第 10 波(78 架,用户 10 组、验收 8 组、手持 8 组;base / ro0 / ro1)、第 11 波(44 架,出货剖面对关掉:手持 10 组、卡扣 4 组、快速无锁 4 组、悬停交接 4 组)、第 12 波(悬停交接 8 组三臂,24 架;两架带返航);启动、话题、静态三个测试随剖面的默认值改写 | 实现与测试完成,未提交;`command_require_observer` 保持 false:三个场景与悬停交接里等观测器接管再发都没有显著收益;默认开启在手持、卡扣、快速无锁里没有看到损失,悬停交接里没有显著的损失(两臂各三分之一架次是跟踪器的失败);真机门槛未关 | [gimbal_command_implementation.md](gimbal_command_implementation.md)、P18 |
+| P19 三个云台参数移进 `gimbal:` 组 | 2026-12-30 | 用户指令:把 `camera.use_gimbal`、`controller.gimbal_window_min_deg`、`controller.gimbal_window_keep_frac` 移进 gimbal 组。节点的声明与读回、三份剖面、静态与启动测试、文档跟着改;桥的两份剖面只改了交叉引用的注释 | 完成,未提交;主工作区 ctest 27 / 27、静态 38、话题 9、启动三例,变异 13 个全杀,两架冒烟命中 | [gimbal_command_implementation.md](gimbal_command_implementation.md)、P19 |
 
 ### 0.3 与原计划(§1–§5)的对照
 
@@ -343,9 +347,11 @@ a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速
 
 `vertical_pn` 为假时垂直律是原来的级联高度跟踪:高度差乘 `K_dz` 得到爬升率需求,再乘 `K_az` 得到 `a_z`。观测器还没有输出时(隔离期)只有级联。参数为假、或者最近一帧已经超过 0.3 s 没有被接受时,级联之外高低通道还在终端段(`R < terminal_tilt_range`)内作为一个附加项加进 `a_z`,上限是 `el_term_max`,按 `(terminal_tilt_range − R)/terminal_tilt_range` 斜坡引入。
 
-**推力矢量与油门。** 水平指令加上沿视线分量得到水平加速度,与 `a_z + g` 一起构成推力方向。倾角帽在 `R < terminal_tilt_range` 时从 65° 放宽到 68°。云台窗口下限 `gimbal_window_min_deg`(45°,P12)限制抬头的程度,使目标留在画面下沿以上,这也限制了抬头刹车能发出多少。油门取自实际的姿态:`clamp((a_z + g)/cos(实际倾角), 2, 50)`,再加推力轴阻力前馈 `axis_drag_coeff·v_up·|v_up|`(P13)。尾段里还有几样本文不展开的机制:目标贴到画面上沿或下沿时对 `a_z` 的重新居中覆盖(最多 8 m/s²,只改油门)、深俯仰时的推力方位预算、姿态参考的 EMA 与限速。
+**推力矢量与油门。** 水平指令加上沿视线分量得到水平加速度,与 `a_z + g` 一起构成推力方向。倾角帽在 `R < terminal_tilt_range` 时从 65° 放宽到 68°。云台窗口下限 `gimbal.gimbal_window_min_deg`(45°,P12)限制抬头的程度,使目标留在画面下沿以上,这也限制了抬头刹车能发出多少。油门取自实际的姿态:`clamp((a_z + g)/cos(实际倾角), 2, 50)`,再加推力轴阻力前馈 `axis_drag_coeff·v_up·|v_up|`(P13)。尾段里还有几样本文不展开的机制:目标贴到画面上沿或下沿时对 `a_z` 的重新居中覆盖(最多 8 m/s²,只改油门)、深俯仰时的推力方位预算、姿态参考的 EMA 与限速。
 
 **航向。** `ω_z += K_yaw·(方位误差)`。`leso.yaw_ff_gain` 大于 0 时再加上成形后的 `λ̇_az` 前馈;剖面里增益是 0,航向是纯比例的。`controller.max_yaw_rate` 限制航向速率。
+
+**相机方位保持(可选,剖面里关;P16)。** `controller.yaw_hold_rate_max` 大于 0 且观测器已接管时,航向误差律取过限幅之后,再把两项加到机体角速率上:倾斜通道自身的指令旋转经俯仰关节给相机方位的摆动 `s`(`cameraAzimuthRate`,与隔离期那条补偿同一个式子),份额 `controller.yaw_hold_twist_frac` 以绕推力轴的旋转去抵(Tikhonov,预算钳位),其余在 `(1 − 份额) × 预算` 内以绕世界竖直的旋转去抵、超出预算的线性退让到三倍处。`controller.lateral_rate_max` 大于 0 时另把接管后横向倾角参考的限速压到这个值。三个都是 0 时新代码一行都不执行。律、代价与实飞证据见 [so3_decoupled_implementation.md](so3_decoupled_implementation.md)。
 
 **输出。** 推力和三轴机体角速率,经 `apm_bridge` 送到飞控。
 
@@ -398,7 +404,9 @@ a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速
 
 观测器没有输出之前,1–26 和 74–89 里的大部分是 NaN。记录器 `tools/airsim_diag/recorder.py` 按位置命名这些值,所以数量和位置不随值的来源删除而变。
 
-**`[LESO-CFG]` 日志行。** 节点加载参数时打印全部 `leso.*` 的主要值、η 估计器的配置、速度律的五个值(`Rwin`、`imgFloor`、`launchV`、`termR`、`imgSlope`;2026-12-28 `imgFloor=` 加在 `launchV=` 之前,`etaEst=` 删除)、地面发射隔离期的五个设置和尾部的 `axLos=`、`axFrac=`、`drg=`。核对一次飞行实际生效的参数时看这一行。
+**`[LESO-CFG]` 日志行。** 节点加载参数时打印全部 `leso.*` 的主要值、η 估计器的配置、速度律的五个值(`Rwin`、`imgFloor`、`launchV`、`termR`、`imgSlope`;2026-12-28 `imgFloor=` 加在 `launchV=` 之前,`etaEst=` 删除)、地面发射隔离期的五个设置、`hold=<预算>/<份额> lat=<限速>`(P16 的三个参数,在 `cap=` 之前)和尾部的 `axLos=`、`axFrac=`、`drg=`。核对一次飞行实际生效的参数时看这一行。节点另每 100 ms 记一行 `hold swing= sens= twist= world= fade= lat=`(保持的逐拍量;不能作用的拍 swing 为 nan;P16)。
+
+**MISSION 云台指令(P17;2026-12-30 起主剖面里开着)。** `gimbal.command_enable` 为真时,节点在控制定时器自己的提前返回之后,到达那里的每一拍发布一帧 `quadrotor_msgs/msg/GimbalCommand`(话题 `topics.gimbal_command`);捕获后的刹车保持和末段丢框(COAST、LEVELHOLD)在观测器的 `step` 之前返回,那里的拍发无效指令,桥自己的律接手相机。它是一个关节速率:相机绕图像左轴(关节轴)的世界系转动,相机 FLU 俯仰(向下)为正,叠加在执行器自己的稳定之上。律在 `src/gimbal_command.h`(只被节点包含):俯仰单轴只能让相机轴在机体的 x-z 平面里转,所以目标是视线在这个平面上的投影(也是图像行居留、光轴与视线夹角最小的点),误差是相机轴到这个投影的关节角,按 `gimbal.tracking_gain` 成比例、另有 `gimbal.error_rate_max`(15 deg/s)的界——比例项要求的相机转速就是目标在画面里移动的速率,跟踪器跟不上就丢框,增益 6 在手持发射的几何里这样把相机带偏过。两项前馈是视线自身的运动(`ff_los`,总在)和机体指令转动带动这个平面的转动(`ff_body`,乘 `gimbal.body_feedforward`)。参考是导引读到的视线(观测器有效时是它的状态,之前是外推到当下的实测视线,观测器接管之前的无框帧也外推到当下),`gimbal.command_require_observer` 为真时观测器接管之前不发。有效性四件事同时成立:最近一帧带框的帧到达后 0.5 s 内(等于桥的 `gimbal.los_timeout`,只看那一帧的时间,后来的无框帧或被观测器门拒的帧都不管);相机位姿到达后 0.1 s 内(等于桥的 `gimbal.command_timeout`;桥在飞控姿态不新鲜时不发布位姿);视线不落在关节轴旁;所在的拍不是捕获后的保持或末段丢框。`gimbal.use_gimbal` 为假时没有相机位姿,指令永远无效(开关为真时加载告警一次)。任一不成立时 `valid` 为假、速率 0。apm_bridge 在 MISSION 里执行有效且未过期(它的 `gimbal.command_timeout`,0.1 s)的指令,其余时间用它自己的 LOS 律;律之后的保护(滚转保护带、无反馈停、MISSION 窗口、机械行程、限速)都留在桥里。发布在控制定时器自己的提前返回(没有可用的导引缓存,或缓存陈旧 2.5 s 以上)之后、任务自己的分支之前;提前返回的那些拍什么都不发。日志:`[GIMBAL-CMD]`(启动)、`gcmd`(起作用的拍每 100 ms 一行,角度是度)。不用相机世界仰角的原因、真云台台架与仿真对照见 [gimbal_command_implementation.md](gimbal_command_implementation.md)。
 
 **任务脚本写入的参数。** 仿真任务脚本 `airsim_intercept_mission.py`(betaflight 仓库)不调参,只写仿真自己的九个值:相机(`camera.width_px`、`height_px`、`fov_deg`,并去掉 `camera.intrinsics`)、`imu_bias`(全 0)、`controller.v_des`(来自 `--guidance-speed`,默认 20)、`controller.axis_drag_coeff`(仿真器的 0.0396)、`leso.debug_topic` 和 `leso.aim_drop_m`(0.20),脚本化的悬停交接场景再写 `controller.standing_start`。脚本用 `launch_interceptor.py`(`use_simulation:=False use_radar:=False parameters:=<写好的剖面>`)起节点,等到 `Interceptor node ready`,从 yaml 的 `interceptor_node:` 读剖面。
 
@@ -464,7 +472,6 @@ a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速
 | 参数 | 剖面值 | 声明默认 | 用途 |
 |---|---|---|---|
 | `control.rate` | 100.0 | 100.0 | 控制环速率 (Hz):观测器预测与导引都在这一拍上运行 |
-| `camera.use_gimbal` | true | false | 相机是否装在云台上(位姿来自 /fpv/gimbal) |
 | `controller.v_des` | 30.0 | 15.0 | 巡航闭合速度上限 (m/s),也是终端速度地板的上界(仿真里任务脚本按 `--guidance-speed` 写入) |
 | `controller.quarantine_speed_ceiling` | 20.0 | 18.0 | 尚无尺度无关距离时的闭合速度封顶 (m/s),不超过 v_des;0 = 无 |
 | `controller.turn_radius_cap_factor` | 1.0 | 0.8 | 转弯半径限速的系数:限速 = 系数·√(g·tan(倾角帽)·距离),节点夹到 [0.3, 1.0] |
@@ -493,8 +500,9 @@ a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速
 | `controller.a_lat_tilt_end_deg` | 85.0 | 85.0 | 同上,end |
 | `controller.capture_range` | 0.5 | 2.0 | 捕获判定的距离 (m):导引读到的距离小于它,是三个捕获条件之一 |
 | `controller.max_yaw_rate` | 0.15 | 0.0 | 航向速率上限 (rad/s);0 = 只受 physics.max_body_rate 限制 |
-| `controller.gimbal_window_min_deg` | 45.0 | 0.0 | 单轴云台的 MISSION 窗口下限:抬头(轴向刹车)受限,使目标留在画面下沿以上;0 = 关 |
-| `controller.gimbal_window_keep_frac` | 0.5 | 0.5 | 窗口计算保留的半视场比例 |
+| `controller.yaw_hold_rate_max` | 0.0 | 0.0 | 相机方位保持的预算 (rad/s):绕推力轴速率的钳位、世界竖直速率在乘份额之前的钳位;0 = 关(P16) |
+| `controller.yaw_hold_twist_frac` | 0.0 | 0.0 | 相机方位保持里放到绕推力轴旋转上的份额 (0..1);世界竖直部分的预算是 (1 − 份额) × 预算 |
+| `controller.lateral_rate_max` | 0.0 | 0.0 | 观测器接管后横向倾角参考的限速 (rad/s);0 = controller.max_att_rate |
 | `controller.use_imu_axial_speed` | true | false | true:轴向律读 IMU 积分的本机速度在相机光轴方位上的投影;false:读本机沿视线的闭合速度(观测器上一拍的 Vc_own,下限 0) |
 | `controller.ground_launch_pn` | true | true | 从静止起飞(地面发射,或悬停交接的静止起步)时启用从静止起步的导引律:观测器隔离期里的方位角率律用观测器的 N 和本机闭合速度;地面发射另接入 launch.* 的五个设置,静止起步另接入它自己的爬升界;false = 空中任务的律 |
 | `controller.v_pn_ref` | 12.0 | 12.0 | m/s,方位角率律的参考速度,不超过 v_des;只有观测器接管之前的横向律读它(空中任务的速度;从静止起步时的下限) |
@@ -518,18 +526,37 @@ a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速
 | `launch.lateral_rate_max` | 0.5 | 0.0 | 地面发射隔离期横向倾角参考的速率上限 (rad/s);0 = 关 |
 | `launch.los_rate_tau` | 0.3 | 0.0 | 地面发射隔离期导引律所读实测 λ̇ 的 EMA 时间常数 (s);0 = 关 |
 | `launch.yaw_rate_max` | 1.2 | 0.0 | 地面发射隔离期航向通道的速率预算 (rad/s);0 = 关 |
+| `gimbal.use_gimbal` | true | false | 相机是否装在云台上(位姿来自 /fpv/gimbal);2026-12-30 从 `camera.` 移入(P19) |
+| `gimbal.gimbal_window_min_deg` | 45.0 | 0.0 | 单轴云台的 MISSION 窗口下限:抬头(轴向刹车)受限,使目标留在画面下沿以上;0 = 关;2026-12-30 从 `controller.` 移入(P19) |
+| `gimbal.gimbal_window_keep_frac` | 0.5 | 0.5 | 窗口计算保留的半视场比例;2026-12-30 从 `controller.` 移入(P19) |
+| `gimbal.use_gimbal` | true | false | 相机是否装在云台上(位姿来自 /fpv/gimbal);2026-12-30 从 `camera.` 移入(P19) |
+| `gimbal.gimbal_window_min_deg` | 45.0 | 0.0 | 单轴云台的 MISSION 窗口下限:抬头(轴向刹车)受限,使目标留在画面下沿以上;0 = 关;2026-12-30 从 `controller.` 移入(P19) |
+| `gimbal.gimbal_window_keep_frac` | 0.5 | 0.5 | 窗口计算保留的半视场比例;2026-12-30 从 `controller.` 移入(P19) |
+| `gimbal.command_enable` | true | false | 任务期间向 apm_bridge 发云台俯仰速率指令;false = 不发,相机由桥自己的 LOS 律带着走(P17;2026-12-30 起主剖面开启,声明默认不变) |
+| `gimbal.tracking_gain` | 3.0 | 3.0 | 云台指令的比例增益 (1/s),作用在相机轴到视线投影的关节角上 |
+| `gimbal.error_rate_max` | 0.2618 | 0.2618 | 比例项 `tracking_gain × 关节角误差` 的界 (rad/s,15 deg/s):跟踪器要跟得上的画面运动;前馈不受它限制 |
+| `gimbal.body_feedforward` | 0.0 | 0.0 | 关节平面随机体指令旋转而转动的前馈 (0..1) |
+| `gimbal.command_require_observer` | false | false | true:观测器接管之前不发云台指令(那段时间是桥自己的律);false:第一帧框起就是节点的律 |
+| `topics.gimbal_command` | "/fpv/gimbal_command" | "/fpv/gimbal_command" | 云台指令的发布话题;开关为 false 时剖面不列它,打开时必须列 |
 
 2026-12-28 删除了 41 个节点声明参数(P15;节点声明数 196 → 155,其中标量类型 194 → 153,两个向量参数 `camera.intrinsics`、`imu_bias` 不动):其中 39 个是旧主剖面的键,另两个(`leso.eta_estimator`、`controller.dither_radar_range`)只以声明默认值存在,三份剖面里都没有。三份剖面里都不再有这些键:`guidance.backend`;`estimation.w_guess`、`estimation.freeze_width`、`estimation.vel_smooth_tc`;`perception.bbox_size_std_dev`;`controller.N`、`controller.terminal_brake_range`、`controller.lateral_decay_floor`、`controller.lateral_decay_start`、`controller.target_axial_feedforward_limit`、`controller.visual_speed_gain`、`controller.terminal_speed_bbox_threshold`、`controller.dither_amp`、`controller.dither_freq`、`controller.dither_min_range`、`controller.dither_max_bbox`、`controller.dither_radar_range`;`leso.eta_estimator`、`leso.eta_q`、`leso.eta_sigma_frac`、`leso.eta_r_floor`、`leso.eta_gain_cap`;以及雷达融合的 `radar.pos_std`、`radar.vel_std`、`radar.max_range`、`radar.handover_max_range`、`radar.width_min`、`radar.width_max`、`radar.vel_aid_after_lock`、`radar.vel_aid_std`、`radar.width_window`、`radar.width_min_bbox`、`radar.width_scale`、`radar.bbox_range_ratio` 和七个 `radar.width_reanchor_*`。此外,三份剖面还去掉了 `perception.bbox_pos_std_dev`(节点从来不声明它),旧主剖面与台架剖面还去掉了 `physics.drag_coeff`(节点从来不声明它;它只留在 `config/harness_params.yaml` 里,ROS2 仿真的被控对象读它)。三份剖面的键数:主 172 → 131、harness 149 → 110、台架 113 → 77,保留下来的键取值不变。雷达剩下的 19 个参数见 §0.4.7 和 `src/interceptor_node.cpp` 的 `declare_parameters`。
+
+2026-12-29 P16 另加了三个节点声明参数(`controller.yaw_hold_rate_max`、`controller.yaw_hold_twist_frac`、`controller.lateral_rate_max`,声明默认都是 0,主剖面里也都是 0):主剖面的键数 131 → 134;harness 与台架两份冻结剖面不带它们,运行时用声明默认值。P17 另加六个节点声明参数(`gimbal.command_enable`、`gimbal.tracking_gain`、`gimbal.error_rate_max`、`gimbal.body_feedforward`、`gimbal.command_require_observer`、`topics.gimbal_command`;声明数 158 → 164):主剖面多了 `gimbal:` 块的五个键(134 → 139,取值等于声明默认),`topics.gimbal_command` 不在剖面里;另两份剖面不带它们。2026-12-30 主剖面把 `gimbal.command_enable` 改成 true 并列出 `topics.gimbal_command`(139 → 140);声明默认都不变,harness 与台架两份冻结剖面不带这些键,照旧是关的。
 
 另有不少量不是节点参数,改它们要改代码。控制器的代码常量 `AdvancedHybridController::kQuarantineN`(2.0,观测器接管之前方位角率律的导航比)。结构体的默认值:`LesoParams::vc_own_floor`(6 m/s),观测器的 `x2_max`(3 rad/s)、`tau_d_relax`(1.5 s)、`stale_hold_s`(1.0 s)、`stale_tau`(1.0 s)、`innov_noise_ref`(0.02 rad)、`innov_gain_floor`(0.15)、`innov_tau`(0.5 s)、`reject_reset_streak`(3),η 估计器的 `eta_max`(20)、`eta_start`(0.15)、门控的四个阈值、沉降时间(0.4 s)和 `settle_growth`(0.15)。此外还有直接写在函数里的字面量,例如 §0.4.4 的校正里那一些。
 
 ### 0.6 测试与验证
 
-`CMakeLists.txt` 登记 22 个测试(P14 时的 21 个加 P15 新增的 `guidance_chain_test`):20 个主机上的 C++ 回归二进制、静态参数测试和节点启动冒烟测试;话题测试 `test/interceptor_topics_test.py` 在 source 过的工作区里用 unittest 单独跑。2026-12-24 重跑(`3ee66aa` 加上 P11 的改动)时是 18 个,全部通过;P15 的运行结果见该条。与导引有关的:
+`CMakeLists.txt` 登记 27 个测试(P15 时的 22 个、P16 新增的四个、P17 新增的 `gimbal_command_test`):25 个主机上的 C++ 回归二进制、静态参数测试和节点启动冒烟测试;话题测试 `test/interceptor_topics_test.py`(8 个用例)在 source 过的工作区里用 unittest 单独跑。2026-12-24 重跑(`3ee66aa` 加上 P11 的改动)时是 18 个,全部通过;P15 的运行结果见该条;P16 的 26 / 26 见该条;P17 的 27 / 27(私有副本的构建,以及终审、终检的修正之后主工作区的最终构建)见该条。与导引有关的:
 
 | 测试 | 钉住的内容 |
 |---|---|
-| `guidance_chain_test`(`test/guidance_chain_golden.h`,P15 新增) | 观测器栈与控制器的逐位对照,经测试里逐拍复述的节点 leso 接线(`bbox_callback` 的 leso 路径,以及控制节拍到调用控制器为止;不复述终端丢框的 COAST/LEVELHOLD、冻结指令、越过与重开两个捕获触发、刹车保持、`ctrl_coeff_`、任务状态机——清单在测试文件头),在一个小型确定性被控对象上闭环,对五个交战过程——发射架起飞(保持姿态的助推由加速度计脱扣、捷联姿态、50 m 高 5 m 轨道 2.5 m/s)、静止起步(悬停交接)、空中起飞(触发时在动、节点不知道本机速度、级联高度跟踪、20 m 轨道 4 m/s)、可选项全开(SFT、扰动前馈、APN 偏置、偏航前馈、cos² 天顶守卫开,沿视线分量关,60° 发射对 8 m/s 轨道)、丢框(无隔离期、无从静止律、闭合速度来自观测器、1 s 没有框和跟踪器重初始化、FC 姿态)——与 2026-12-29 从提交 `2f012bd` 重录的表(首录 2026-12-28)逐值相同(3386 项检查)。`kQuarantineN` 改 1e-12、远场权限斜坡改 1e-10、隔离限速或高低通道的竖直分量改 1e-7(相对)、`range_known` 恒真,都会使它失败(2026-12-29 在最终源码上重做,记录在验收证据目录);唯一存活的变异是交换乘法顺序的 `att_bank * att_lat`(等价) |
+| `guidance_chain_test`(`test/guidance_chain_golden.h`,P15 新增) | 观测器栈与控制器的逐位对照,经测试里逐拍复述的节点 leso 接线(`bbox_callback` 的 leso 路径,以及控制节拍到调用控制器为止;不复述终端丢框的 COAST/LEVELHOLD、冻结指令、越过与重开两个捕获触发、刹车保持、`ctrl_coeff_`、任务状态机——清单在测试文件头),在一个小型确定性被控对象上闭环,对五个交战过程——发射架起飞(保持姿态的助推由加速度计脱扣、捷联姿态、50 m 高 5 m 轨道 2.5 m/s)、静止起步(悬停交接)、空中起飞(触发时在动、节点不知道本机速度、级联高度跟踪、20 m 轨道 4 m/s)、可选项全开(SFT、扰动前馈、APN 偏置、偏航前馈、cos² 天顶守卫开,沿视线分量关,60° 发射对 8 m/s 轨道)、丢框(无隔离期、无从静止律、闭合速度来自观测器、1 s 没有框和跟踪器重初始化、FC 姿态)——与 2026-12-29 从提交 `2f012bd` 重录的表(首录 2026-12-28)逐值相同(3386 项检查)。`kQuarantineN` 改 1e-12、远场权限斜坡改 1e-10、隔离限速或高低通道的竖直分量改 1e-7(相对)、`range_known` 恒真,都会使它失败(2026-12-29 在最终源码上重做,记录在验收证据目录);唯一存活的变异是交换乘法顺序的 `att_bank * att_lat`(等价) |(P16 对测试的场景结构只做了带默认值的加法扩展:保持设置、跟踪器框滞后与丢失、云台滞后与流速率、目标蛇形、指标;五张金表不变) |
+| `controller_camera_hold_test`(P16 新增) | 相机方位保持:三个设置全 0 时每条指令与原律相同;`cameraAzimuthRate` 与隔离期四行逐位相等、与相机方位的中心差分一致;门控(观测器未激活、隔离期、悬停交接、助推保持期都不作用);份额 0 时就是隔离期的形式;误差律的限幅不被保持占用;世界竖直部分的三段与连续性;份额 1 时世界竖直部分为 0;规范 Test 2 的运动学;扭转的 Tikhonov 形式与跨过推力轴的连续性;近天顶渐隐;横向限速;校验。11 项 |
+| `attitude_decoupling_bench`(`test/attitude_decoupling_golden.h`,P16 新增) | 保持的闭环台架:台架对 `guidance_chain_test` 场景的扩展全取默认值时 latch 交战的哈希仍是 `guidance_chain_golden::kLatch`;五个保持开的交战与 2026-12-29 录的表逐位一致(4991 项检查)。`--bench`、`--calib`、`--sens`、`--trace` 不进 ctest |
+| `so3_spec_reference_test`(`test/so3_spec_reference.h`,P16 新增) | 规范参考实现的内部数学;规范 Test 2 的对照(规范逐字的律机头过冲 42.9°、推力轴偏离 7.7°,不满足它自己的 5° 判据);绕推力轴的灵敏度阶梯;飞行律尾部的复述与 `compute_control` 逐位一致 |
+| `derotation_shake_test`(P16 新增) | 规范 Test 1:节点去旋转路径在滚转、俯仰抖动下的残余(42 Hz 位姿流、33 Hz 曝光、87 ms 延迟),p90 0.063–0.097°;反向对照(最新位姿、零阶保持、戳偏 15 ms)都不通过 |
+| `gimbal_command_test`(P17 新增,18 项) | MISSION 云台指令的律:关节角与独立基向量夹角一致(1e-12)且符号正确、AIM 的 80° 对 60° 没有渐隐(默认参数下指令是误差项的界,不是 0);闭环一阶收敛(界关掉);误差项的界只包住比例项、界处连续、闭环里匀速段接一阶尾段;`losRateVector` 与两项前馈各是误差的中心差分(1e-9);绕推力轴、相机在目标上前馈恰为 0;图像行偏移与滚转无关;无效输入给出 `ok = false` 与速率 0;钳位 ±600°/s;参考的来源、0.5 s 的边界与跨帧保持(没有“当前帧有没有框”的入参)、相机位姿的年龄门 |
 | `controller_scale_free_test` | 距离未知和已知两种情况下的速度律(框的像素宽度已不是这条律的输入,“栈里没有宽度”由静态测试钉住);隔离期里速度是封顶值;距离可信之后各个上限跟着距离走;空中任务的方位角率律在单独一拍上的形式;参数校验;陡仰角爬升下限;有效的尺度无关距离恰为 0(控制器会抛异常,按“没有距离”交给它时指令与距离未知的一拍逐位相同) |
 | `leso_eta_slope_test` | η 估计器与 Python 参考实现(`test/leso_eta_slope_reference.py`)逐帧一致;合成接近上的行为;门控;经过 `LesoStack` 的 `R_sf` 与 `b0 = 1/R_sf` |
 | `leso_eta_gate_test` | 门控对框的尺寸台阶该做什么,对丢帧和飞过目标不该做什么 |
@@ -537,17 +564,17 @@ a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速
 | `controller_launch_quarantine_test` | 地面发射隔离期五个设置的生效范围 |
 | `leso_guidance_test` | ENU 基底的符号、去旋转的不变性、本机加速度的符号、观测器的跟踪、丢帧 |
 | `guidance_limits_test`(含 `pixelToLosNav`)、`controller_arrival_axial_cap_test`、`controller_leso_el_term_test`、`controller_leso_along_los_test`、`controller_axial_along_los_test`、`controller_axis_drag_test`、`controller_standing_start_climb_test`、`controller_launch_hold_test`、`controller_launch_release_test`、`controller_gimbal_window_test`、`controller_thrust_test` 等 | 各条纯函数律和各条设置 |
-| `leso_params_consistency_test.py` | 静态检查,见下(35 个用例:P15 的 33 个,2026-12-29 加了“距离为 0 是节点的捕获、到不了控制器”和“harness 读的剖面键”) |
-| `interceptor_node_startup_test.py` | 节点在主剖面上启动并打印 `[LESO-CFG]`,记录以 `axLos= axFrac= drg=` 结尾(P12 加) |
-| `interceptor_topics_test.py`(原名 `relative_imm_ukf_topics_test.py`,P15 改名) | 节点订阅与发布的话题表(ROS 图;6 个用例:默认 7 个订阅 / 2 个发布,另测雷达两路订阅与调试数组的发布) |
+| `leso_params_consistency_test.py` | 静态检查,见下(38 个用例:P15 的 33 个,2026-12-29 加了“距离为 0 是节点的捕获、到不了控制器”“harness 读的剖面键”、P16 的“相机方位保持”和 P17 的“云台指令”,2026-12-30 加了 P19 的“云台组”) |
+| `interceptor_node_startup_test.py` | 三例(P17 起两例,2026-12-30 随剖面的默认值改写、同日加了第三例):剖面原样(指令开着)——节点启动、打印以 `axLos= axFrac= drg=` 结尾的 `[LESO-CFG]` 记录(P12 加)、1 s 后还在、`[GIMBAL-CMD] topic= gain= ff= requireObserver=` 一行(期望值取自剖面)、约 2 s 后一次性的“没有订阅者”告警、没有“`gimbal.use_gimbal` 为假”的加载告警;`gimbal.command_enable:=false`——记录照旧,没有任何 `[GIMBAL-CMD]`;`gimbal.use_gimbal:=false`——记录照旧,那条点名的加载告警恰好一次 |
+| `interceptor_topics_test.py`(原名 `relative_imm_ukf_topics_test.py`,P15 改名) | 节点订阅与发布的话题表(ROS 图;9 个用例:默认 7 个订阅 / 2 个发布,另测雷达两路订阅、调试数组与云台指令的发布,后者的话题名跟 ROS 规则、打包剖面(指令开着)下的图、开关压掉后的图) |
 
-静态测试把“栈里没有宽度”写成了对源码的断言:`leso_guidance.h` 去掉注释后不含 `L_nom`、`b0_source`、`use_estimator_width` 等标识符;`LesoStack::step` 的参数恰好是 `[t_now, dt, a_world, v_des_cruise, vc_own]`;`b0` 和 `range_measured` 那两行的原文;导引状态只来自那个块;观测器喂的是实测视线;观测器闭合速度的投影基准不会跨任务残留;任务脚本写入的键集合(`apply_interceptor_profile` 的字面键,含 `controller.axis_drag_coeff`);各参数的声明默认值、转发和校验;ROS harness(`prototype/ros2_sim_node.py`)读参数的剖面键是三份剖面都用的那一个(2026-12-28 改名后 harness 读不到任何参数而照常运行,是验收复查发现的);节点的各条距离规则读的是钳到 0 也照原样的尺度无关距离,控制器拿到的是另一组名字(`range_known_ctrl` / `r_ctrl`)。(2026-12-28 之前还有两条——`w_guess` 的读取限于 IMM-UKF、像素门只在 `imm_ukf` 后端上——随被断言的代码一起删除。)
+静态测试把“栈里没有宽度”写成了对源码的断言:`leso_guidance.h` 去掉注释后不含 `L_nom`、`b0_source`、`use_estimator_width` 等标识符;`LesoStack::step` 的参数恰好是 `[t_now, dt, a_world, v_des_cruise, vc_own]`;`b0` 和 `range_measured` 那两行的原文;导引状态只来自那个块;观测器喂的是实测视线;观测器闭合速度的投影基准不会跨任务残留;任务脚本写入的键集合(`apply_interceptor_profile` 的字面键,含 `controller.axis_drag_coeff`);各参数的声明默认值、转发和校验;ROS harness(`prototype/ros2_sim_node.py`)读参数的剖面键是三份剖面都用的那一个(2026-12-28 改名后 harness 读不到任何参数而照常运行,是验收复查发现的);节点的各条距离规则读的是钳到 0 也照原样的尺度无关距离,控制器拿到的是另一组名字(`range_known_ctrl` / `r_ctrl`)。P16 的用例(`test_camera_hold_settings`)另钉住三个保持参数的声明默认值、转发、校验文案、保持块逐行(含退让三行)、扭转项以机体 z 并入、并入在第一道钳位之后、`[LESO-CFG]` 的 `hold=` 段和 `hold` 日志格式。P17 的用例(`test_gimbal_command_settings`)钉住四个云台参数与话题的声明类型、默认值、读取与校验文案,发布者只在开关为真时创建,发布块逐片按序(框时间只在带框的新一帧上刷新、无效时不发 NaN),任务复位清框时间,律的头文件只被节点包含,主剖面的 `gimbal:` 块,以及两份桥剖面里执行这条指令要读的五个键。(2026-12-28 之前还有两条——`w_guess` 的读取限于 IMM-UKF、像素门只在 `imm_ukf` 后端上——随被断言的代码一起删除。)
 
-变异检验在私有副本上做过:P8 44 个、P9 62 个、P10 69 个变异体,全部被杀死;P15 的金表变异(12-29,日志在验收证据目录)6 个里 5 个被杀死,唯一存活的是等价的乘法交换 `att_lat * att_bank`;12-29 新加静态用例的变异(含钉住行之后再写一次标志)全部被抓到。飞行验证的数字在本文的 P8–P10。去宽度(P8)完成时的源码上,六场景验收批 18/18 命中、18/18 返航;宽度先验差 2.5 倍上下时,旧节点的撞前脱靶从 0.17 m 变到 0.32–1.05 m,先验错的时候它在用户场景 4 架里脱靶 3 架;新节点带着同样的错先验全部命中。之后 P9(方位钳位的顺序)和 P10(陡仰角爬升下限、轴向限速)的六场景批都带 `--no-return`,在 P10 的源码上是 16/18:五个场景全部命中,用户场景 1/3。单后端化(P15)之后的六场景批与悬停交接的交错对照见 P15。
+变异检验在私有副本上做过:P8 44 个、P9 62 个、P10 69 个变异体,全部被杀死;P15 的金表变异(12-29,日志在验收证据目录)6 个里 5 个被杀死,唯一存活的是等价的乘法交换 `att_lat * att_bank`;12-29 新加静态用例的变异(含钉住行之后再写一次标志)全部被抓到。飞行验证的数字在本文的 P8–P10。去宽度(P8)完成时的源码上,六场景验收批 18/18 命中、18/18 返航;宽度先验差 2.5 倍上下时,旧节点的撞前脱靶从 0.17 m 变到 0.32–1.05 m,先验错的时候它在用户场景 4 架里脱靶 3 架;新节点带着同样的错先验全部命中。之后 P9(方位钳位的顺序)和 P10(陡仰角爬升下限、轴向限速)的六场景批都带 `--no-return`,在 P10 的源码上是 16/18:五个场景全部命中,用户场景 1/3。单后端化(P15)之后的六场景批与悬停交接的交错对照见 P15。 P16(12-29,私有副本;记录拷贝在证据目录的 `tests_review/mutation_records/`):单测 28 个里 27 个被杀死(存活的 M24 去掉门控里的 `omega_world.allFinite()`,等价),静态钉子 38/38,台架 23 个里 22 个(存活的 T11 在逐拍云台流下等价),规范参考与去旋转 19/19。同日晚间的对抗评审另做 25 个变异体,查出行为测试放过的 9 个(渐隐、退让终点、中间份额下的两个预算、机体 z 限幅、p/q 重钳、关节速率钳位的尺度、扭转钳位);单测补强后全部被杀死。P17(12-29,记录在 `gimbal_move/tests_review/`):律的头文件 18 个里 17 个(存活的一个是沿关节轴、与投影正交的惰性项,已从源码删去),静态 20 / 20,桥的执行器头文件 15 / 15,桥的接口 10 个里 9 个(存活的 `\|\| protection` 是死代码,提前返回已经处理了保护),桥的节点测试重建 12 / 12,剖面 6 / 6。终审之后的第二轮(同日,`tests_review/final_fix_mutations/`):针对界、有效性与位姿门,律的头文件 10 / 10、静态钉子 7 / 7;桥的回调与切换日志,节点测试重建 2 / 2;桥的执行器头文件 3 / 3(`gimbal_tracking_test` 杀死)。终检之后的修正(捕获保持与末段丢框的门、无框帧的参考外推、切换的原因同一把锁里定、目标框的负数秒时间戳)的变异记录在同一目录的 `after_check/`。
 
 ### 0.7 代码索引
 
-行号对应 2026-12-28 单后端化之后的工作树(P15)。
+行号对应 2026-12-29 P17 之后的工作树(P15 的行号在 P16、P17 之后已重取;`src/leso_guidance.h` 这两次都没有改)。
 
 | 内容 | 位置 |
 |---|---|
@@ -556,22 +583,29 @@ a_z              = clamp(a_el · cos(λ_el), ±a_z_limit),再受 a_z_slew 的速
 | 膨胀率估计器 `EtaSlopeConfig`、`EtaSlopeEstimator`:`update`、外推 `eta`、`undoSizeFilter` | `src/leso_guidance.h:467-1065`(`update` 559,`eta` 861,`undoSizeFilter` 958) |
 | `LesoParams`、`kRangeUnknown`、`etaSlopeCfg`、`LesoOutput` | `src/leso_guidance.h:1070-1250` |
 | `LesoStack`:复位、`visionUpdate`、`step`、`updateRange`、`channelCmd` | `src/leso_guidance.h:1252-1652`(`reset` 1267,`visionUpdate` 1304,`step` 1359,`updateRange` 1504,`channelCmd` 1590) |
-| `LesoInput` | `src/advanced_hybrid_controller.h:86-145` |
-| `range_known`、`r_gate` | `src/advanced_hybrid_controller.h:863-864` |
-| 横向律(方位角率律与观测器接管) | `src/advanced_hybrid_controller.h:886-1016` |
-| 轴向速度律 | `src/advanced_hybrid_controller.h:1018-1128` |
-| 垂直律、沿视线分量 | `src/advanced_hybrid_controller.h:1129-1399` |
-| 推力矢量、油门、航向 | `src/advanced_hybrid_controller.h:1401-1882`(航向 1833-1843,油门 1848-1871) |
+| `cameraAzimuthRate`(P16) | `src/advanced_hybrid_controller.h:73-80`(隔离期那四行是它的第二份拷贝,测试钉住两者逐位相等;`boresightAzimuth`(光轴方位)紧随其后) |
+| `LesoInput` | `src/advanced_hybrid_controller.h:111-172` |
+| `range_known`、`r_gate` | `src/advanced_hybrid_controller.h:955-956` |
+| 横向律(方位角率律与观测器接管) | `src/advanced_hybrid_controller.h:978-1108` |
+| 轴向速度律 | `src/advanced_hybrid_controller.h:1110-1219` |
+| 垂直律、沿视线分量 | `src/advanced_hybrid_controller.h:1221-1448` |
+| 推力矢量 | `src/advanced_hybrid_controller.h:1493-1649` |
+| 地面发射助推、姿态参考的 EMA 与限速 | `src/advanced_hybrid_controller.h:1651-1830` |
+| 两通道角速率、相机方位保持(P16)、航向 | `src/advanced_hybrid_controller.h:1832-2013`(保持 1929-2012,航向 2000-2012) |
+| 油门、机体速率的钳位、保持的并入 | `src/advanced_hybrid_controller.h:2015-2065` |
+| MISSION 云台指令的律(P17) | `src/gimbal_command.h`(`gimbalPoseFresh` 97、`gimbalPitchRateCommand` 119、`gimbalCommandReference` 171) |
 | 纯函数律(`pixelToLosNav` 在 17) | `src/guidance_limits.h` |
-| 参数声明与加载、`[LESO-CFG]` | `src/interceptor_node.cpp:114-413`、`415-768`(日志在 700-744) |
-| 雷达中段:`process_radar`、`fill_cache_from_radar`、`bbox_matches_radar`、`update_vision_handover` | `src/interceptor_node.cpp:854-1082` |
-| `bbox_callback` | `src/interceptor_node.cpp:1083-1312` |
-| 导引状态块 | `src/interceptor_node.cpp:1349-1383` |
-| 捕获与终端 | `src/interceptor_node.cpp:1514-1668` |
-| `step` 的调用与 `LesoInput` 的填写 | `src/interceptor_node.cpp:1669-1752` |
-| 调试数组 | `src/interceptor_node.cpp:1846-1945` |
-| 任务起点的复位 | `src/interceptor_node.cpp:2026-2033` |
-| `imu_callback`(其中 `a_world` 与本机速度的积分在 2221–2224) | `src/interceptor_node.cpp:2166-2235` |
+| 参数声明与加载、`[LESO-CFG]` | `src/interceptor_node.cpp:136-475、477-851`(日志在 766-780) |
+| 雷达中段:`process_radar`、`fill_cache_from_radar`、`bbox_matches_radar`、`update_vision_handover` | `src/interceptor_node.cpp:944-1171` |
+| `bbox_callback` | `src/interceptor_node.cpp:1173-1401` |
+| 导引状态块 | `src/interceptor_node.cpp:1439-1484` |
+| MISSION 云台指令的发布(P17;定时器自己的提前返回之后、任务自己的分支之前) | `src/interceptor_node.cpp:1553-1614` |
+| 捕获与终端 | `src/interceptor_node.cpp:1733-1837` |
+| `step` 的调用与 `LesoInput` 的填写 | `src/interceptor_node.cpp:1838-1918` |
+| 调试数组 | `src/interceptor_node.cpp:2017-2117` |
+| 任务起点的复位 | `src/interceptor_node.cpp:2206-2279`(云台指令的框时间在 2261-2262) |
+| `imu_callback`(其中 `a_world` 与本机速度的积分在 2407-2410) | `src/interceptor_node.cpp:2352-2420` |
+| `gimbal_callback`(其中云台位姿到达时间在 2436;P17 的位姿年龄门读它) | `src/interceptor_node.cpp:2422-2438` |
 | 仿真任务脚本的参数写入(`apply_interceptor_profile`) | betaflight `src/test/sitl/airsim_intercept_mission.py:171-227` |
 
 ### 0.8 文档之外:已清理的和有意留着的
@@ -945,7 +979,7 @@ A 与 B 在 n=4 下无差别 → **最终剖面取 A**(已写入 mission 脚本�
 
 用户决定: 真机上这扇窗口不是硬约束,但仍要导引尊重窗口(不靠放宽仿真参数过关)。
 
-**改动**(`advanced_hybrid_controller.h`, `set_gimbal_window(window_min_deg, keep_frac)`;节点参数 `controller.gimbal_window_min_deg`(默认 0 = 关)与 `gimbal_window_keep_frac`(0.5);AirSim LESO 剖面设 `90 − pitch_mission_max = 20`):在静态抬头帽(35°)之后加一条**随目标高低角变化的低头下限**。相机贴在窗口下界时视轴仰角 = 机头仰角 + window_min,要让目标离画面下缘至少保留 keep(= keep_frac × 垂直半视场)的角度,前倾量必须满足
+**改动**(`advanced_hybrid_controller.h`, `set_gimbal_window(window_min_deg, keep_frac)`;节点参数 `controller.gimbal_window_min_deg`(默认 0 = 关)与 `gimbal_window_keep_frac`(0.5)(两个键 2026-12-30 起在 `gimbal:` 组里,见 P19)(两个键 2026-12-30 起在 `gimbal:` 组里,见 P19);AirSim LESO 剖面设 `90 − pitch_mission_max = 20`):在静态抬头帽(35°)之后加一条**随目标高低角变化的低头下限**。相机贴在窗口下界时视轴仰角 = 机头仰角 + window_min,要让目标离画面下缘至少保留 keep(= keep_frac × 垂直半视场)的角度,前倾量必须满足
 
     tf ≥ window_min − los_el − keep      (tf 低头为正;负值即允许的抬头量)
 
@@ -1045,7 +1079,7 @@ A 与 B 在 n=4 下无差别 → **最终剖面取 A**(已写入 mission 脚本�
 
 #### P7 续 8: 发射段姿态盲区闭环——带日期的姿态增量(2026-11-26 晚)
 
-**用户决定**:发射段姿态盲区用方案 A(仿真器侧补出漏掉的转动);跟踪器锯齿自行核查;仿真里的 `ap_hover_throttle` 取相称值;真机启用 `controller.gimbal_window_min_deg: 20`。
+**用户决定**:发射段姿态盲区用方案 A(仿真器侧补出漏掉的转动);跟踪器锯齿自行核查;仿真里的 `ap_hover_throttle` 取相称值;真机启用 `controller.gimbal_window_min_deg: 20`(这个键 2026-12-30 起叫 `gimbal.gimbal_window_min_deg`,见 P19)。
 
 **方案 A 的落地形态与字面不同,原因如下**。"挂载/碰撞状态下报出相邻两帧真值姿态差分"等价于把漏掉的转动当作角速度重发一遍,先试的就是这条路:约 1800 °/s 的角速度脉冲进了角速度环——飞控姿态任务 100 Hz、对陀螺零阶保持 10 ms,5 ms 的脉冲被积分 0/1/2 次,电机饱和,载具翻滚(ts1_r1)。所以改成**带日期的姿态增量**,不经过陀螺和角速度环:
 
@@ -2131,7 +2165,7 @@ L1 之所以以前不要紧:34 架记录的标准场景里,观测器接管之后
 - 新节点比基线早到的距离门(R_sf 0.63–0.83)与隔离期封顶 18 m/s:速度需求低 1.3–2.6 m/s 约 2 s,对这一架的脱靶贡献小;要动的话按 η(到达时间)开门,先 A/B。
 - `0.88` 轴向下限在隔离期之后被冻结(两个节点都有)。
 - 刹车种子把三维闭合速度沿机头方向当成水平速度:爬升通过后载具以 11 m/s 倒飞(真机风险,两个节点都有,P9 没改)。
-- 手持发射的 4 g 助推实际只送到约 1 g 就结束(0.23 s),载具先掉 0.5 m;仿真里相机的偏航是世界稳定的,机头偏视线 11–19° 也没人管——手持的仿真结果搬上真机之前要先改这两处。
+- 手持发射的 4 g 助推实际只送到约 1 g 就结束(0.23 s),载具先掉 0.5 m;仿真里相机的偏航是世界稳定的,机头偏视线 11–19° 也没人管——手持的仿真结果搬上真机之前要先改这两处。(2026-12-29 注:前半句不成立。仿真里相机的偏航不是世界稳定的——`apm_bridge/src/airsim_gimbal.cpp` 的 MISSION 路径每拍把世界姿态表达成机体系相对姿态后只提取俯仰关节角并重建成纯关节旋转,相机方位随机体的滚转和偏航,与真机的俯仰单轴云台同一机理;12-29 录制的验收/用户场景里中段光轴误差 7.7–23.3°。见 P16。)
 - R_sf 在这个几何里瞬变很大(30–45 m 处 0.4 倍到 2.5 倍,持续 0.2–0.6 s);可信门的第一版失败,见第 4 节。
 - 真机没飞过;独立评审只做了读者这一层(五个读者 + 对抗核查),改动本身没有另起评审。
 
@@ -2456,3 +2490,227 @@ L1 之所以以前不要紧:34 架记录的标准场景里,观测器接管之后
 - `config/harness_params.yaml` 与 `config/bench_rig_params.yaml` 仍冻结为旧副本:只删掉了上面这些已删除的键,值不变,也没有补之后新增的 `leso.*` 键。
 - 记录上的缺口:任务脚本不记录节点二进制的路径或哈希;`/fpv/leso/debug` 没有落盘(日志里只有 10 Hz 的 `ctrl` 和 5 Hz 的 `[LESO]`);话题测试没进 `ctest`。
 - 改动都未提交;真机没有飞。
+
+### P16(2026-12-29):按 SO(3) 几何解耦规范的审计、相机方位保持及其执行分配的实飞对照
+
+**0. 用户要求**:“请根据半捷联四旋翼拦截机SO(3)几何解耦控制开发实现文档,优化现在的drone_interceptor项目,实现半捷联(Pitch 单轴云台)四旋翼拦截机在高速、大倾角机动下的 PN + IBVS + SO(3) 几何姿态控制 闭环,彻底消除大倾角下的横航向耦合(Roll/Yaw 串扰)与视觉测量混叠,提升命中率和可靠性”。规范是 `doc/so3_decoupled_control_spec.md`(未入库,原文未动)。证据目录 `~/workspace/so3_decoupled_20261229/`(`README.md` 是导航)。完整论述在 `doc/so3_decoupled_implementation.md`;这里是摘要和飞行结果。
+
+**1. 规范对照**(实现文档 §1)
+- 规范的坐标与 SO(3) 代数在节点的 ENU/FLU 约定下自洽;它的测量端去旋转、时间同步、3D-PN、“飞控不重复混控”节点里已经实现(形式更强);它的协调偏航前馈 `R^T[0,0,ψ̇]` 就是现行两通道律的每个航向项。
+- 不适用于本机的三项:以机体偏航为基准的 `λ_az`(带坡度时相机方位偏离机体偏航 14–50°)、全姿态 `e_R` 的绕推力轴扭转项、1.5 rad/s 的偏航预算(2026-12-16 已 A/B)。把规范 `step()` 逐字转写后跑它自己的 Test 2:机头过冲 42.9°、推力轴偏 7.7°,不满足它自己的 5° 判据——`R_d` 的构造让 `e_R` 项与前馈互相对拉。§7.2 的 `atan2(−R01, R11)` 带滚转时偏最多 59°。一位没有看过任何已有结论的工程师独立得出同一结论。
+- 现行两通道律已经是几何律:推力轴走 S² 测地旋转,航向是世界竖直方向的旋转并经 `R^T` 映射到机体(对机体 z 的 0.15 rad/s 限幅不动推力轴:`ḃ3 = R[q, −p, 0]`)。
+
+**2. 本机的耦合机理**(实现文档 §2)
+- 俯仰单轴云台的相机方位由机体携带。倾斜通道自身的旋转(压坡、带坡度的俯仰)经俯仰关节让相机方位以 `s = λ̇_c(ω_tilt)` 摆动,跟踪器的框滞后图像运动,滞后的视线角以虚假视线率进入观测器。公式(`cameraAzimuthRate`,即隔离期 `yaw_roll_comp` 的算术)代数精确,但关节项的正则化让它带坡度时偏低(关节权限约 0.75 时最多约 10%,推力轴附近更多);用实测机体角速率代入,预测的相机方位率与实测的相关系数 0.89–0.96。
+- 隔离期里已有补偿(`launch.yaw_rate_max`),观测器接管之后没有:验收场景中段光轴 5–11°,用户场景接管后方位误差 10–28°(横向机动以约 1 rad/s 把相机方位往回拖,航向环顶在 0.15 rad/s 限幅;任务脚本的中止线是 27.4°)。
+- “彻底消除”不成立:相机离推力轴 0–45°,能转动相机方位的机体旋转只有绕世界竖直(1:1,但推力矢量的方位跟着转)和绕推力轴(不动推力轴,但相机只在离轴时跟得上:灵敏度 `g = cos ε / cos(ε − θ)`,实测 0.45–0.92;并滚转图像)两种,保持指向只能拿横向权限或图像滚转来换。
+- 更正:P9 里“仿真里相机的偏航是世界稳定的”不成立——仿真桥的 MISSION 路径只提取俯仰关节角并重建成纯关节旋转,相机方位随机体的滚转和偏航,与真机同一机理(那里已加旁注)。
+
+**3. 实现**(实现文档 §3;默认全 0,关闭路径与改动前逐位相同)
+- `controller.yaw_hold_rate_max`(预算,rad/s)、`controller.yaw_hold_twist_frac`(放到绕推力轴旋转上的份额)、`controller.lateral_rate_max`(观测器接管后横向倾角参考的限速)。观测器接管后:先绕推力轴 `k = clamp(−frac·s·g/(g² + 0.25²), ±B)`,剩余的摆动走世界竖直方向,预算 `(1 − frac)·B`,预算内全补偿、超出预算线性退让到 3 倍处归零;并入在航向误差律取完 0.15 限幅之后,机体 z 限幅只多出预算。输入是指令形式的倾斜旋转,相机轴取最新云台样本。
+- 代码:`src/advanced_hybrid_controller.h`(`cameraAzimuthRate()`、成员与 setter、`compute_control` 的保持块与返回处、横向限速两行)、`src/interceptor_node.cpp`(声明、转发、`[LESO-CFG]` 的 `hold=`、10 Hz `hold` 日志行)、`config/interceptor_params.yaml`(三个键,0.0)。隔离期的四行与推力线不动。
+- 过程中改过两次:(a) 世界竖直部分第一版是硬钳位——冒烟架里末段摆动 2–3 rad/s 时与横向机动正反馈(光轴 24°,撞前脱靶 0.70/0.98 m),改为退让;(b) 绕推力轴的部分第一版把世界向量 `z_meas × k` 加进了机体角速率(读成机体速率是一次 `k·sin(tilt)` 的俯仰类转动,会动推力轴),单测代理抓到,改为机体 z,静态钉子拒绝世界向量形式。第一波 A/B 的扭转两臂因此作废。
+
+**4. 测试**(实现文档 §4)
+- 新增 `controller_camera_hold_test`(12 项;评审后补了精确关节速率下的中心差分、退让终点、两个部分都乘渐隐、份额 0.5 时的两个预算、机体 z 限幅与 p/q 重钳、关节速率钳位的尺度)、静态 `test_camera_hold_settings`、`attitude_decoupling_bench`(闭环台架 + law-on 金表 `attitude_decoupling_golden.h`)、`so3_spec_reference_test`(规范参考实现、规范 Test 2 对照、飞行律尾部与 `compute_control` 逐位一致)、`derotation_shake_test`(规范 Test 1)。`guidance_chain_test.cpp` 只做了带默认值的加法扩展,五张金表不变。
+- 规范 Test 1:节点去旋转路径在滚转 ±41°/±28°、俯仰 ±30° 下 p90 0.063–0.097°,时间偏移 0 ms;反向对照(最新位姿 11.6°/23.1°,戳偏 15 ms 在 400°/s 下 4.3°)全部不通过。
+- 规范 Test 2 对照表(相机离推力轴 30°):飞行律无保持 3 s 内不收敛、积分误差 41.3°·s;绕世界竖直(预算 1.0)0.76 s、10.5、推力轴偏离 18.1°(无保持 14.3°);绕推力轴(预算 1.0/2.0)0.60/0.49 s、9.5/8.2、推力轴 13.0/12.9°。
+- 规范 Test 3(15 m/s、2 g 蛇形)在闭环台架里:0.5 g 在这副植物横向权限的边上(基线 8 个相位 7 个命中、中位 0.53 m),2 g 够不着(只记录)。
+- 闭环台架保持关时对 AirSim 基线:撞前脱靶在 10% 内,光轴误差低 38–60%(云台关节滞后取 0.5 s 用户场景进 30% 内、验收超出)。台架把绕推力轴排在第一,实飞没有证实——它的云台关节 0.02 s 就跟上、偏航环各轴独立、跟踪器对图像滚转不敏感。
+
+**5. 飞行**(AirSim,同一实例,`--no-return`,每对内各臂相邻、臂序每对轮换、按架次序号配对;撞前脱靶与命中按批处理脚本的真值判定;`airsim/ab_table.py`)
+- **绕世界竖直的保持**(验收 8 对,预算 0.6 rad/s):命中 8/8 对 8/8;指向配对 −0.59°(8/8,p = 0.008);撞前脱靶 0.45 → 0.62 m(配对 +0.20 m,2 对更好/6 对更差,p = 0.047)。不采用。
+- **绕推力轴的保持,仿真器自带的偏航环**(纯 P,`p_yaw` 10 / `i_yaw` 0):验收 8 对,预算 1.0 / 1.5 / 2.0 rad/s 都是 8/8 命中,撞前脱靶与指向的配对差都不显著,中段光轴误差峰值从 8° 涨到 12–14°;用户 4 对,base 4/4,三档预算合计 3/11(脱靶 0.77–1.40 m,全是横向)。原因在偏航环:机体 z 的指令 0.7–1.1 rad/s 只兑现 71–74%,rms 跟踪误差 0.45–0.75 rad/s;滚转、俯仰的跟踪与 base 相同。
+- **绕推力轴的保持,真机的偏航环**(预算 1.0 rad/s;`--fc-cli` 装 p 28 / i 46 / f 84,兑现 0.99):
+
+| 场景 | 对数 | 命中 base / twist | 撞前脱靶中位 base / twist(m) | 光轴误差均值 base / twist(°)与配对差 |
+|---|---|---|---|---|
+| 验收(8 m @ 2.5 m/s) | 6 | 6 / 6 | 0.36 / 0.46(配对 −0.01,p = 0.66) | 2.60 / 1.07,−1.50°(6/6,p = 0.031) |
+| 用户(20 m @ 5 m/s) | 16 | 15 / 15 | 0.45 / 0.57(+0.15,4 对更好/10 对更差,p = 0.27) | 6.16 / 3.37,−2.66°(16/16,p < 0.001) |
+| 手持(10 m @ 6 m/s,相位 −45°) | 8 | 2 / 2 | 命中架 0.58 / 0.90 | 6.20 / 2.50,−3.69°(8/8,p = 0.008) |
+
+  光轴误差在三个几何里都显著变小(40–60%),命中与撞前脱靶没有。手持的脱靶构成从横向(base 横向 +0.3…+1.2 m)变成上下(twist 上下 −0.42…−1.39 m,比 base 高 0.5 m)。代价:图像以 1–1.8 rad/s 滚转、相机仰角有到 7° 的瞬态、验收 6 架末段进 COAST 的日志行 35 条(base 0)。
+- **两臂的脱靶差在哪里**(只用真值;实现文档 §5.5):观测器接管前(发射后 0–3.0 s)两臂的横向加速度逐 0.5 s 配对无差别;接管后 0.4–0.9 s 起扭转臂向右的加速多 1.56 m/s²(16 对,p < 0.001),最近点前 1.0 s 的直线零控脱靶用户 −1.20 m(p = 0.003)、验收 −1.21 m(p = 0.031)、手持 +1.72 m(p = 0.008)。base 自己的横向脱靶是系统性的:三个几何里都从气球后面通过(30 架里 28 架,沿气球速度的落后量中位 0.06 / 0.21 / 0.85 m)。分叉的来源没有查清(用户场景里扭转臂观测器的方位视线率在接管后 0.2–0.6 s 比真值低 0.025 rad/s,p = 0.006;验收里没有这个偏置)。
+- **探索性对照**(`airsim/wave6/`,同上,三臂 base、`leso.apn_kr` 0.5、`apn_kr` 1.0,手持与用户各 8 对):手持 2/8 对 2/8 对 2/8,用户 7/8 对 7/8 对 6/8,撞前脱靶的配对差 −0.02 / +0.03 m(p ≥ 0.84);`apn_kr` 1.0 在用户场景有一架 15 m 脱靶(中段光轴背向目标,跟踪丢失)。APN 偏置不是基线横向落后的缺口,剖面不动。
+
+**6. 决定与遗留**
+- **剖面不改**:三个参数在所有剖面里都是 0。指向不是撞前脱靶的限制因素(指向降了 40–60%,命中与脱靶没有变好);保持依赖偏航速率环跟上 1 rad/s 的指令——仿真器的纯 P 环下它把用户场景从 4/4 打到 3/11,真机的偏航环目前不跟指令(2026-12-11 的两份 rosbag:指令 0.12–0.13 rad/s,实测 0.52–0.57 rad/s,方向常相反)。
+- 写进真机剖面的门槛(实现文档 §6):真机偏航环跟上指令;仿真器装真机偏航环、三个几何各 ≥ 24 对、撞前脱靶的配对差在 0.10 m 内且命中率不低于 base;六场景验收批在两个时段各飞一轮;真机录像回放看跟踪器在图像滚转下的框滞后。
+- 仿真器与真机的一处差异:仿真器飞控的偏航环是纯 P,1–2 rad/s 的机体偏航指令只兑现七成;`--fc-cli` 可以装真机的环,是否把它定成仿真基线待用户定。
+- 改动都未提交;8 个新文件未跟踪(清单在实现文档的遗留里,含用户写的规范);规范 Test 3 没有进 AirSim;横向限速 0.5 rad/s 在台架上转弯几何不可飞,参数留在代码里;两臂脱靶差的来源没有查清。
+
+### P17(2026-12-29):MISSION 云台指令搬进节点,apm_bridge 执行
+
+**0. 用户指令**:“在MISSION模式下,云台控制应该在drone_interceptor实现更为合理;当MISSION时,在apm_bridge中接收并执行drone_interceptor的云台控制指令”;随后提示 C20-S 云台接在 `/dev/ttyUSB0`,可以连接做调试和验证。单独成文:[gimbal_command_implementation.md](gimbal_command_implementation.md)(律、执行器、测试、真云台台架与仿真对照);证据目录 `~/workspace/so3_decoupled_20261229/gimbal_move/`(说明在它的 `README.md`)。这里留摘要,仿真两波的表由 `docsync/fill_gimbal_doc.py` 的同目录脚本从逐架产物生成。
+
+**1. 结论**(那份文档的 §0–§2)
+- MISSION 的俯仰律在节点里(§0.4.7)。目标是视线在关节平面(机体 x-z 平面)上的投影——俯仰单轴能到达的、离视线最近的点,也是图像行居留的位置;误差是相机轴到这个投影的关节角,按 `gimbal.tracking_gain` 成比例、另有 `gimbal.error_rate_max`(15 deg/s)的界,再加视线自身运动、机体指令转动带动这个平面的两项前馈,输出相机绕关节轴的世界系转动速率。apm_bridge 在指令有效且未过期(它的 `gimbal.command_timeout`)时执行它,其余时间用它自己的 LOS 律;律之后的保护(滚转保护带、无反馈停、MISSION 窗口、机械行程、限速)都留在桥里,两个来源一视同仁。
+- 规范 §4.1 的世界仰角形式不适用于俯仰单轴云台。设计的第一版照它做了,被三位批评者否掉:AIM 姿态是仰角 80°,近天顶渐隐在 71.6° 以上让指令恰为 0 而有效标志仍为真,气球从下面降过去也没人把相机放下来;机体绕推力轴自转时相机的世界仰角在变,但相机轴始终在它能到达的平面里离视线最近的点上,关节再动只会更远(相机在目标上时这项前馈恰为 0);“世界仰角误差 = 图像行误差”不成立——图像行为零的点是 `atan(tan λ / cos Δaz)`,桥的 `1/cos` 项是正确做法。
+- P17 完成时剖面不改:`gimbal.command_enable` 是 false;2026-12-30 起主剖面默认开启(用户的决定),`gimbal.command_require_observer` 经 A/B 保持 false,见 P18。仿真两波(78 + 56 架,同实例交错)里图像行误差在每个场景都变小(中位:用户 1.88° → 1.42°、验收 0.97° → 0.71°);基线与 g3 在用户和验收全中(第 7 波用户 g6 10 / 12),撞前脱靶的配对差在 ±0.1 m 内;手持几何基线只有 1/6、1/8 命中,没有界时增益 6 把相机带偏(第 7 波),加界后 g3 2/8、g6 4/8、界关的 g3nb 0/8(第 8 波),界开对界关的脱靶 8 组里 6 组更小、2 组持平,机制没有量出来;终检之后的最终二进制另飞了一波确认(第 9 波)。
+
+**2. 实现**(那份文档的 §2–§3)
+- 节点:`src/gimbal_command.h`(纯头文件,只被节点包含)、`src/interceptor_node.{h,cpp}`(六个声明参数、发布者、控制定时器里的发布块——定时器自己的提前返回之后、任务自己的分支之前,捕获后的刹车保持和末段 COAST 也发;提前返回的拍不发——任务起点的复位、`[GIMBAL-CMD]` 与 10 Hz 的 `gcmd` 日志)、`config/interceptor_params.yaml` 的 `gimbal:` 块。
+- 有效性四件事:最近一帧带框的帧到达后 0.5 s(等于桥的 `gimbal.los_timeout`;只看那一帧的时间,后来的无框帧或被观测器门拒的帧都不管)、相机位姿到达后 0.1 s(等于桥的 `gimbal.command_timeout`)、视线不落在关节轴旁、所在的拍不是捕获后的保持或末段丢框(这两支分支在观测器的 `step` 之前返回,它的输出在那里是冻结的)。第一版设计用观测器的 `fed_ok` 当门(观测器每拒一帧指令就失效一拍,两条律以帧率来回切换);第 7 波飞的版本按当前帧有没有框来判(跟踪器每报一次丢目标两条律就换一次),位姿也没有年龄门——后两处是终审揪出来的;捕获后的保持与末段丢框里指令还有效是终检揪出来的。
+- 误差项的界也是终审之后加的:比例项要求的相机转速就是目标在画面里移动的速率,跟踪器跟不上就丢框,框停在原处、读到的视线随相机转,指令把相机越带越远。第 7 波(没有界)里增益 6 在手持发射约 8° 的初始偏差上失控。
+- 桥(apm_bridge,HEAD `41358d4` 之上未提交):`GimbalTrackingController::stepMission` 在一把锁里决定用外部指令还是自己的律;外部路径不低通,缺轴置 0,每轴按 `gimbal.tracking_max_rate` 限幅(保方向比例),与自己的律共用斜率状态,切换连续;`stepExternal` 是只给测试用的原语,开关为关时抛异常;串口与 AirSim 两个执行器的 MISSION 分支;节点订阅 `/fpv/gimbal_command`(参数 `gimbal.mission_command_from_interceptor` 为真才建),回调把读消息的每一步都放在 try 里,拒收非有限速率、负数秒和超前于时钟的时间戳;切换日志写回到自己律的原因(指令无效,还是没有新鲜指令),原因与那一拍的律在同一把锁里定下;一直就有的目标框回调同样拒收负数秒的时间戳。消息 `quadrotor_msgs/msg/GimbalCommand`。
+- 仿真任务脚本(betaflight):`trajectory.csv` 追加相机姿态四列(`TRAJECTORY_COLUMNS`,47 列)。
+
+**3. 测试**(§0.6;三个测试编写代理的报告与两轮变异记录在 `gimbal_move/tests_review/`)
+- 节点包:`gimbal_command_test`(18 项)、静态 `test_gimbal_command_settings`、话题测试加 2 例、启动测试改为两例;桥包:`gimbal_external_command_test`,`gimbal_tracking_test`(+10 个函数)、`gimbal_node_test`(8 → 14,TIMEOUT 60 → 120)、`gimbal_mount_window_test` 加例;betaflight 的任务脚本单测加 1 例。私有副本的构建上节点 ctest 27 / 27、静态 37、话题 8,桥 ctest 20 / 20;终审修正之后在主工作区的最终构建上重跑,结果相同(`gimbal_move/main_*_final.log`)。
+- 第一轮代理抓到并已改的三处:框时间原来每拍按 `has_bbox` 续期(0.5 s 的窗口实际用不上:无框帧 0 s 就失效,静默要 2.5 s 才失效);`gimbal_node_test` 加例后 61 s,超过 60 s 的 TIMEOUT;`ff_body` 里一项沿关节轴、与投影正交的惰性项(头文件变异里唯一存活的那个,已删)。发现的两处既有缺陷当时未改,2026-12-30 已修(apm_bridge,未提交):`updateMissionControl` 每轴门里的 `|| protection` 是死代码,已删;桥节点退出时在途的 motor_idle CLI 查询把退出拖到 `cli.timeout_s`,现在析构先停链路的 CLI(`Client::stopCli()`)再 join 工作线程,测试 `cli_exit_test`、`custom_link_cli_stop_test`。
+- 终审(四个只读视角加逐条批驳,`gimbal_move/final_review.json`)确认了 26 条,其中行为上的三条按设计改了代码(上一节的有效性与位姿门),另外改了桥的回调、切换日志、`stepExternal`,文档与注释里的十来处数字和措辞。第二轮变异:律的头文件 10 / 10、静态钉子 7 / 7、桥的节点测试 2 / 2、桥的执行器头文件 3 / 3。终检(`gimbal_move/final_check.json`,同样的四个视角)确认了 38 条:行为上的一条是捕获后的保持与末段丢框里指令还有效(第 8 波因此带着它飞),按“那些拍发无效指令”改了;其余是数字与措辞——界开对界关的脱靶是 8 组里 6 组更小、2 组持平,两臂读到的视线同样准,这个差别没有机制上的证据;速率阶跃的行程混了两种口径;第一轮桥的节点测试重建是 12 个不是 9 个;另外补了 `stepMissionLaw`(原因与那一拍的律同一把锁)、目标框的负数秒时间戳拒收、`camera.use_gimbal` 为假时的告警。
+
+**4. 真云台台架**(C20S fw38,`/dev/ttyUSB0`;台架脚本充当导引节点,桥二进制是新的;那份文档的 §5)
+- `mission_live.py --command-law 1.5` ALL PASS(终审、终检的修正之后各又跑了一遍,结果相同):目标梯形每级与目标差不超过 0.03°;NaN 速率、超前 1 s 的时间戳、负数秒的时间戳被拒收,节点仍在目标上;指令断流后回退到桥自己的律并保持,恢复后重新执行;指向窗口下界之外时相机停在下界,回 AIM 正常。
+- 速率阶跃:到指令速率一半用 50–100 ms,停指令后多余行程 1.5–5.4°。
+- 没有做:底座被手动转动时锁定的残差(用户当时不方便)——它决定 `gimbal.body_feedforward` 开不开、开多少。相机用完放回原位(水平、机尾侧)。
+
+**5. 仿真交错对照**(同一实例、`--no-return`、每臂装真机的偏航环 p 28 / i 46 / f 84;`gimbal_move/airsim/wave7.sh` 与 `wave8.sh`,汇总脚本 `gimbal_move/airsim/tools/wave_summary.py`;数字由脚本生成)
+
+第 7 波,终审修正之前的代码:g3 = `gimbal.command_enable=true`,g6 = 再加 `gimbal.tracking_gain=6.0`。
+
+| 场景 | 组数 | 命中 base / g3 / g6 | 撞前脱靶中位 base / g3 / g6(m) | 图像行误差 base / g3 / g6(°) | 配对差 |
+|---|---|---|---|---|---|
+| 用户（20 m @ 5 m/s） | 12 | base 12/12、g3 12/12、g6 10/12 | 0.56 / 0.50 / 0.48 | 1.88 / 1.42 / 1.00 | g3 命中 12 对 12,撞前脱靶 +0.00 m(6 对更好 / 6 对更差,p = 1.00),图像行 -0.49°(11-1-0,p = 0.006);g6 命中 10 对 12,撞前脱靶 +0.01 m(5 对更好 / 5 对更差,p = 1.00),图像行 -0.88°(11-1-0,p = 0.006) |
+| 验收（8 m @ 2.5 m/s） | 8 | base 8/8、g3 8/8、g6 8/8 | 0.34 / 0.35 / 0.38 | 0.97 / 0.71 / 0.64 | g3 命中 8 对 8,撞前脱靶 +0.00 m(4 对更好 / 3 对更差 / 1 对持平,p = 1.00),图像行 -0.23°(8-0-0,p = 0.008);g6 命中 8 对 8,撞前脱靶 +0.03 m(3 对更好 / 5 对更差,p = 0.73),图像行 -0.31°(8-0-0,p = 0.008) |
+| 手持（10 m @ 6 m/s，相位 −45°） | 6 | base 1/6、g3 0/6、g6 0/6 | 0.76 / — / — | 1.22 / 1.04 / 0.82 | g3 命中 0 对 1,图像行 -0.20°(6-0-0,p = 0.031);g6 命中 0 对 1,图像行 -0.42°(4-2-0,p = 0.688) |
+
+读数在第 8 波的表之后,两波一起读。
+
+第 8 波,最终代码(跨帧保持的有效性、位姿年龄门、15 deg/s 的界):g3 = 界开(声明默认),g3nb = `gimbal.error_rate_max=1000`(界关,即第 7 波的 g3),g6 = 增益 6、界开。
+
+| 场景 | 组数 | 命中 base / g3 / g3nb / g6 | 撞前脱靶中位 base / g3 / g3nb / g6(m) | 图像行误差 base / g3 / g3nb / g6(°) | 配对差 |
+|---|---|---|---|---|---|
+| 手持（10 m @ 6 m/s，相位 −45°） | 8 | base 1/8、g3 2/8、g3nb 0/8、g6 4/8 | 0.73 / 0.80 / — / 0.83 | 1.23 / 0.98 / 0.90 / 0.75 | g3 命中 2 对 1,图像行 -0.30°(8-0-0,p = 0.008);g3nb 命中 0 对 1,图像行 -0.32°(8-0-0,p = 0.008);g6 命中 4 对 1,图像行 -0.49°(8-0-0,p = 0.008) |
+| 用户（20 m @ 5 m/s） | 6 | base 6/6、g3 6/6、g3nb 6/6、g6 6/6 | 0.45 / 0.45 / 0.36 / 0.62 | 1.89 / 1.35 / 1.37 / 0.98 | g3 命中 6 对 6,撞前脱靶 -0.05 m(5 对更好 / 1 对更差,p = 0.22),图像行 -0.63°(6-0-0,p = 0.031);g3nb 命中 6 对 6,撞前脱靶 -0.08 m(4 对更好 / 1 对更差 / 1 对持平,p = 0.38),图像行 -0.50°(6-0-0,p = 0.031);g6 命中 6 对 6,撞前脱靶 +0.05 m(3 对更好 / 3 对更差,p = 1.00),图像行 -0.88°(6-0-0,p = 0.031) |
+
+**第 9 波:最终二进制的确认
+
+终检之后又改了两处(捕获后的保持与末段丢框的拍发无效指令;观测器接管之前的无框帧,参考外推到当下),桥的切换日志改成一把锁里出的原因。这里不是对照:只看链路没坏、该是零的量是零。臂:用户 base、g3,3 组;手持 base、g3、g6(界开),4 组。
+
+**用户(20 m @ 5 m/s),3 组**
+
+| 臂 | 命中 | 撞前脱靶中位(m,命中架) | 图像行误差中位(°) | 相机指偏的架次 | 交战内的无效拍 | 捕获后 3 s 内仍有效的拍(架次) | COAST 里仍有效的拍(有 COAST 的架次) | 起飞后 1.6 s 内最大指令(rad/s) |
+|---|---|---|---|---|---|---|---|---|
+| base | 3 / 3 | 0.49 | 1.81 | 0 | 0 | 0(0) | 0(0) | — |
+| g3 | 3 / 3 | 0.51 | 1.37 | 0 | 0 | 0(0) | 0(0) | 0.09–0.12 |
+
+- **g3 对 base**:命中 3 对 3;撞前脱靶(两臂都命中的 3 组)+0.01 m(1 组更好 / 1 组更差 / 1 组持平,符号检验 p = 1.000,符号翻转检验 p = 1.000);都在 3 m 内的 3 组 +0.01 m(1 组更好 / 1 组更差 / 1 组持平,符号检验 p = 1.000,符号翻转检验 p = 1.000);图像行误差 -0.37 °(3 组更好 / 0 组更差,符号检验 p = 0.250,符号翻转检验 p = 0.250);图像列误差 +0.17 °(1 组更好 / 2 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.750);总夹角 +0.04 °(1 组更好 / 2 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.750)。
+
+**手持(10 m @ 6 m/s,相位 −45°),4 组**
+
+| 臂 | 命中 | 撞前脱靶中位(m,命中架) | 图像行误差中位(°) | 相机指偏的架次 | 交战内的无效拍 | 捕获后 3 s 内仍有效的拍(架次) | COAST 里仍有效的拍(有 COAST 的架次) | 起飞后 1.6 s 内最大指令(rad/s) |
+|---|---|---|---|---|---|---|---|---|
+| base | 0 / 4 | — | 1.26 | 0 | 0 | 0(0) | 0(1) | — |
+| g3 | 0 / 4 | — | 0.95 | 0 | 0 | 0(0) | 0(0) | 0.39–0.60 |
+| g6 | 0 / 4 | — | 0.77 | 0 | 4 | 0(0) | 0(1) | 0.46–0.59 |
+
+- **g3 对 base**:命中 0 对 0;都在 3 m 内的 4 组 +0.28 m(1 组更好 / 3 组更差,符号检验 p = 0.625,符号翻转检验 p = 0.625);图像行误差 -0.33 °(4 组更好 / 0 组更差,符号检验 p = 0.125,符号翻转检验 p = 0.125);图像列误差 -0.20 °(3 组更好 / 1 组更差,符号检验 p = 0.625,符号翻转检验 p = 0.375);总夹角 -0.25 °(3 组更好 / 1 组更差,符号检验 p = 0.625,符号翻转检验 p = 0.250)。
+- **g6 对 base**:命中 0 对 0;都在 3 m 内的 3 组 -0.42 m(2 组更好 / 1 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.500);图像行误差 -0.49 °(3 组更好 / 1 组更差,符号检验 p = 0.625,符号翻转检验 p = 0.250);图像列误差 -0.24 °(3 组更好 / 1 组更差,符号检验 p = 0.625,符号翻转检验 p = 0.375);总夹角 -0.16 °(2 组更好 / 2 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.500)。
+
+
+**读数**
+
+- **图像行误差**(相机轴到视线投影的关节角,最近点前 3 s、12 m 以外,按组配对,臂减 base;括号里是更好-更差-持平的组数)在每个场景里都变小,除了第 7 波手持的 g6(相机被带偏的两架在里面),每个指令臂的组数里至多 1 组更差:第 7 波用户(12 组)g3 -0.49°(11-1-0,符号检验 p = 0.006),g6 -0.88°(11-1-0,符号检验 p = 0.006);第 7 波验收(8 组)g3 -0.23°(8-0-0,符号检验 p = 0.008),g6 -0.31°(8-0-0,符号检验 p = 0.008);第 7 波手持(6 组)g3 -0.20°(6-0-0,符号检验 p = 0.031),g6 -0.42°(4-2-0,符号检验 p = 0.688);第 8 波手持(8 组)g3 -0.30°(8-0-0,符号检验 p = 0.008),g3nb -0.32°(8-0-0,符号检验 p = 0.008),g6 -0.49°(8-0-0,符号检验 p = 0.008);第 8 波用户(6 组)g3 -0.63°(6-0-0,符号检验 p = 0.031),g3nb -0.50°(6-0-0,符号检验 p = 0.031),g6 -0.88°(6-0-0,符号检验 p = 0.031)。上引的是组数的符号检验;按均值做的符号翻转检验在 p = 0.008 到 p = 0.500 之间,超过 0.05 的有第 7 波用户 g3(p = 0.093)、第 7 波用户 g6(p = 0.066)、第 7 波手持 g6(p = 0.500)——第 7 波用户场景的那两个是被带偏后假捕获的一架把均值拉了回去,手持的 g6 是相机被带偏的两架。
+- **图像列误差**(视线偏离关节平面的角度,机体带着相机方位才能减小的那一项)没有一致的变化(臂减 base 的中位:第 7 波用户 g3 -0.02°,g6 -0.14°;第 7 波手持 g3 -0.31°,g6 -0.90°;第 8 波手持 g3 +0.12°,g3nb +0.03°,g6 +0.67°;第 8 波用户 g3 -0.02°,g3nb -0.34°,g6 +0.60°)。这个几何里限制指向的是它,不是图像行:用户场景最近点前 3 s、12 m 以外,相机方位落后视线各臂 12–13°,最后一秒各臂 16–18°,俯仰关节帮不上。
+- **用户与验收**:第 7 波用户 12 组:命中 base 12 / g3 12 / g6 10;g3 的撞前脱靶(两臂都命中的 12 组)+0.00 m(6 组更好 / 6 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.366);g6 的撞前脱靶(两臂都命中的 10 组)+0.01 m(5 组更好 / 5 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.641)。第 7 波验收 8 组:命中 base 8 / g3 8 / g6 8;g3 的撞前脱靶(两臂都命中的 8 组)+0.00 m(4 组更好 / 3 组更差 / 1 组持平,符号检验 p = 1.000,符号翻转检验 p = 0.703);g6 的撞前脱靶(两臂都命中的 8 组)+0.03 m(3 组更好 / 5 组更差,符号检验 p = 0.727,符号翻转检验 p = 0.539)。第 8 波用户 6 组:命中 base 6 / g3 6 / g3nb 6 / g6 6;g3 的撞前脱靶(两臂都命中的 6 组)-0.05 m(5 组更好 / 1 组更差,符号检验 p = 0.219,符号翻转检验 p = 0.344);g3nb 的撞前脱靶(两臂都命中的 6 组)-0.08 m(4 组更好 / 1 组更差 / 1 组持平,符号检验 p = 0.375,符号翻转检验 p = 0.125);g6 的撞前脱靶(两臂都命中的 6 组)+0.05 m(3 组更好 / 3 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.562)。
+- 第 7 波用户场景 g6 少的两架:r5 是跟踪器重初始化之后的假捕获(读到的距离 103 m),随后机体被带着猛转、任务脚本以相机偏离目标结束这一架;r6 脱靶 1.3 m。前者的起头不在俯仰指令:起头那一秒、前三次跳框处的指令在 ±0.3 rad/s 以内,第四次重初始化之前到 −0.58、假捕获前 0.1 s 才到 +0.82 rad/s——那时读到的方位已经被跟踪器带着跳了 20°,导引把机体带着猛转。
+- **手持(10 m @ 6 m/s,相位 −45°)**:基线两波都只有个位数里的 1——第 7 波 1 / 6,第 8 波 1 / 8;脱靶全是横向的。第 7 波(没有界)g3 0 / 6、g6 0 / 6,g6 有 2 架相机被带到偏离气球 60°。第 8 波(终审修正之后的代码)g3 2 / 8、g6 4 / 8、界关的 g3nb 0 / 8;相机指偏的架次三臂都是 0。命中数的差别都不显著(g6 对基线 Fisher p = 0.282;界开对界关 McNemar p = 0.500)。
+- **界的必要性来自第 7 波,不来自第 8 波的对照。** 相机的实际转速(真值:起飞后 1.6 s 内最大的 0.3 s 平均转速;先是各架的中位,后是各架的最大):第 7 波手持 base 22、26°/s,g3(没有界)22、26,g6(没有界)45、119——g6 有 2 架的框停在原处、相机被带偏;基线自己的律在同一处已经让相机转得比 15°/s 快,跟踪器跟得上(每架 0.83 次重初始化);增益 3 没有界也没有失控(每架 1.17 次)。所以 15°/s 的界对仿真器的跟踪器是保守的:它保证比例项不再要到跟踪器跟不上的转速,代价是 5° 以上的初始偏差先匀速再线性。
+- **第 8 波里界开对界关**(同一批的 g3 对 g3nb,其余相同):命中 2 对 0;都在 3 m 内的 8 组 -0.36 m(6 组更好 / 0 组更差 / 2 组持平,符号检验 p = 0.031,符号翻转检验 p = 0.031);图像行误差 +0.00 °(4 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.555)。这个差别**没有机制上的证据**:两臂读到的视线同样准,相机实际的转动也差不多(21 对 22°/s 的中位;终检的独立重算);g3nb 多出的重初始化(每架 0.25 对 0.88)和 12 m 外的捕获(1 对 3)不是“跟不上相机”的那一种(终检的事件核对:发射前就开始的检测失败、过靶后的重捕、各臂都有的中段事件);两臂起飞后头 1.6 s 的指令只差在界上(0.36–0.49 对 0.46–0.66 rad/s)。而且 8 组里有 6 组 g3 先于 g3nb 起飞(臂序每组轮转),组内的漂移没有排除。能说的只有:界开的脱靶更小,原因未明。第 8 波用户场景里增益 6 对增益 3:都在 3 m 内的 6 组 +0.13 m(0 组更好 / 4 组更差 / 2 组持平,符号检验 p = 0.125,符号翻转检验 p = 0.125),图像行误差 -0.26 °(6 组更好 / 0 组更差,符号检验 p = 0.031,符号翻转检验 p = 0.031)——增益从 3 往上,线误差换不来脱靶。
+- **交战内指令无效的拍**(10 Hz 日志):第 7 波 g6 在手持 56 拍(4 架)、用户 3 拍(1 架)——跟踪器每报一次丢目标,指令立刻无效、桥换回自己的律;第 8 波四个臂两个场景都是 0——有效性跨帧保持之后,指令只在最后一帧之后 0.5 s 才失效。
+- **捕获之后的保持与末段丢框(COAST)里指令还有效**:第 8 波的指令臂里共 562 拍(捕获后 3 s 内,41 架)、COAST 里 5 拍(2 架),指令最大到 4.1 rad/s。这两支分支在观测器的 `step` 之前就返回,它的输出冻在撞前最后一步,角速率在近距离很大,前馈照着它把相机甩。终检揪出。最终的代码在这些拍发无效指令,桥自己的律接手相机(没有框就保持),与指令出现之前相同;第 9 波里这两个数是零。
+- **第 9 波(最终二进制)**:指令臂合计 11 架,捕获后 3 s 内仍有效的拍 0、COAST 里 0(有 COAST 的 1 架),相机指偏 0 架;命中 用户 base 3/3 / g3 3/3,手持 base 0/4 / g3 0/4 / g6 0/4。交战内指令无效的拍只有手持 g6 4 拍——是中段丢框超过 0.5 s 之后的到期,不是这两种分支里的漏网。
+
+两波各在同一实例上交错、按组配对;波与波之间不比(同一天的命中率也会漂)。命中按批处理脚本的真值判定;图像行/列误差由 `pointing_parts.py` 从 `trajectory.csv` 的相机姿态与真值算出;相机转速与最后一秒的方位误差由同一份轨迹算出。
+
+**6. 决定与遗留**:改动未提交,涉及四个包(drone_interceptor:`src/gimbal_command.h`、节点、剖面、五个测试与两份文档;apm_bridge:执行器、回调、两份剖面、四个测试与 README;quadrotor_msgs:消息;betaflight:任务脚本的轨迹列与单测),新文件要 `git add`。
+
+- **剖面默认开启(2026-12-30)**:主剖面里 `gimbal.command_enable` 为 true、`topics.gimbal_command` 入表,声明默认仍是 false;`gimbal.command_require_observer` 经第 10 波(三个场景)与第 12 波(悬停交接)的对照保持 false。图像行误差的改善是实的;命中率和撞前脱靶在仿真里既没有稳定的收益,也没有稳定的损失(§6 的第 10–12 波)。主剖面就是真机剖面——真机带着指令飞之前,§7 的门槛都还没有关;仿真器的相机对速率指令几乎没有滞后,真机 C20S 对带前馈的速率指令的响应没有飞过。
+- **悬停交接受跟踪器限制**:12 组里脱靶超过 3 m 的两臂是 4 对 4 架,都是跟踪器丢了目标或重初始化到别的物体,导引和相机追着它走;带指令时头 3 s 的跟踪器事件多出一半(45 对 30,二项检验 p = 0.105),没有达到显著,也没有机制上的解释(两条律下相机在交接后的转动相同);都命中的 5 组撞前脱靶名义上偏向关掉的那一臂(0 组更好 / 4 组更差 / 1 组持平)。
+- **手持那一块只读到“没有看到损失”**:第 11 波 10 组命中 on 5 / 10 对 off 4 / 10(McNemar p = 1.000;on 多出的那一架是擦过,按真值击中是 4 对 4),都在 3 m 内的撞前脱靶 -0.06 m(5 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.699);同一个种子在两批里的结果并不重复,10 组只能看出大的效果。
+- **三个云台参数已移进 `gimbal:` 组(2026-12-30)**:`gimbal.use_gimbal`、`gimbal.gimbal_window_min_deg`、`gimbal.gimbal_window_keep_frac`(原 `camera.use_gimbal`、`controller.gimbal_window_min_deg`、`controller.gimbal_window_keep_frac`;叶名、声明默认、取值都没变)。旧名节点不再声明,带了也不出声地被忽略:带旧名的剖面副本或 `--param` 写法既不报错也不生效。
+- **既有问题,2026-12-30 的数据里看到、没有改**:(1)捕获判定只看尺度无关距离——跟踪器重初始化让框尺寸跳了 24 % 时 η 估计把它当成接近,距离估计坍缩,在真值 25 m 处判了捕获(第 10 波 ro0 用户 r8,脱靶 8.48 m;与云台律无关,重初始化在三个臂里都有);可能的修法是给捕获判定加一个“框在变大”的见证,动的是导引核心,要单独做。(2)用户场景三个臂都没过它自己的判据(命中架的撞前脱靶中位 0.63 / 0.51 / 0.645 m,判据 ≤ 0.50 m)。(3)节点量到的视线比真值高约 0.39°(只在一架上量过)。
+- **手持几何的样本太小**:基线自己两波是 1 / 6、1 / 8,指令臂界之前 0 / 6、0 / 6,带界之后 2 / 8、4 / 8(第 7、8 波);第 10 波是 base 4 / 8 对 ro0 1 / 8,40 分钟后第 11 波的同一几何是 off 4 / 10 对 on 5 / 10;命中数的差别都不显著,能说的只有“界开对界关,都在 3 m 内的 8 组脱靶 6 组更小、2 组持平”,而且它的原因没有量出来(实现文档 §6)。
+- **界的证据只有一头**:它挡住的是第 7 波增益 6 那种失控(相机转得比跟踪器跟得上的快);增益 3 没有界时并没有失控,15°/s 的界对仿真器的跟踪器是保守的,在真机上该取多少没有量(实现文档 §7 第 2 条)。
+- **第 8 波的数字是终检之前的代码飞出来的**:捕获后的保持与 COAST 里指令还有效(参考冻结);最终的代码在这些拍发无效指令,第 9 波是最终二进制的确认,不是对照。
+- **“两条律互换时相机不跳”只在 `leso.aim_drop_m` 为 0 时成立**(实现文档 §1)。
+- **相机位姿是律的输入**:`gimbal.use_gimbal` 为假时节点的每一条指令都是无效的(加载时告警一次)。
+- **`gimbal.body_feedforward` 打开之前**还有一处要看:机体前馈读的是节点**发布**的机体角速率,`control.rate_control_attenuation` 打开时它是乘过衰减系数的(0.39),不是物理指令;剖面上这个衰减是关的,前馈也是 0。
+- **两处既有问题已于 2026-12-30 修复**(apm_bridge,未提交):节点退出不再等在途的 motor_idle CLI 查询(析构先让链路把在途请求以 `client stopping` 失败,再唤醒并 join 工作线程;此前退出那一刻恰有请求在途的桥要多活到该请求超时,至多 `cli.timeout_s`);`updateMissionControl` 每轴门里的 `|| protection` 是死代码(它成立的那拍已在函数开头归零并返回),已删,行为不变。
+- **多轴机型**:指令新鲜时它就是整条律,滚转保持与偏航跟踪不再跑;这条指令只属于俯仰单轴的 C20S。
+- **P16 的三个保持参数**也仍是 0。
+
+**真机上还没关的门槛**(实现文档 §7;主剖面 2026-12-30 起指令是开的,它就是真机剖面):实测镜头内参写进两份 yaml;真机跟踪器跟得上的画面速度,它定 `gimbal.error_rate_max`(真机焦距约是仿真器的两倍,增益不要再往上加);锁定在底座转动下的残差,它定 `gimbal.body_feedforward`;带真实飞控的闭环;节点与桥用同一个时钟;飞后检查看桥日志里**有没有** `executing`(一条都没执行时两行切换日志都不出现)。
+
+### P18(2026-12-30):云台指令默认开启;`command_require_observer` 的 A/B
+
+**0. 用户指令**:“请默认开启gimbal.command_enable,command_require_observer做A/B测试,看效果决定是否默认开启。”证据目录 `~/workspace/gimbal_command_default_20261230/`:设计与判据(都写在读结果之前;悬停交接的补飞是事后加的,文件里注明了)、三波的脚本与逐架产物、分析脚本、两组独立复核(五个盲算、五个批驳、两份缺口清单,`analysis/`)与变异记录(`mutation/`)。表与读数在 [gimbal_command_implementation.md](gimbal_command_implementation.md) 的 §6,由 `docsync/fill_gimbal_doc.py` 与 `later_waves.py` 从逐架产物生成;这一条里的配对行也由它们生成。
+
+**1. 剖面**(`config/interceptor_params.yaml`,未提交):`gimbal.command_enable` 改为 true,`topics.gimbal_command` 列进 `topics:`(键数 139 → 140);声明默认都不变——与桥的 `gimbal.mission_command_from_interceptor` 同一个约定:代码默认关、剖面写 true。harness 与台架两份冻结剖面不带这些键,照旧是关的。`gimbal.command_require_observer` 保持 false。主剖面就是真机剖面:真机的下一次 MISSION 起指令就是开的,而 P17 列的真机门槛都还没有关(那份文档的 §7)。同一个剖面的未提交改动里还有 P16 的三个保持参数(都是 0,行为不变)。
+
+**2. 决定**
+- **`gimbal.command_require_observer` 保持 false。** 这是规则的“否则”一支:ro1 没有在任何场景的任何主指标或起飞段次指标上显著好于 ro0。用户命中 ro1 10 对 ro0 9(不一致的组:只在 ro1 命中 r8,只在 ro0 命中 0 组;McNemar p = 1.000);撞前脱靶(都命中的 9 组)+0.18 m(2 组更好 / 7 组更差,符号检验 p = 0.180,符号翻转检验 p = 0.039);验收命中 ro1 8 对 ro0 8(没有不一致的组;McNemar p = 1.000);撞前脱靶(都命中的 8 组)+0.00 m(4 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.750);手持命中 ro1 4 对 ro0 1(不一致的组:只在 ro1 命中 r1、r2、r8,只在 ro0 命中 0 组;McNemar p = 0.250);撞前脱靶(都命中的 1 组)+0.04 m(0 组更好 / 1 组更差,符号检验 p = 1.000,符号翻转检验 p = 1.000);都在 3 m 内的 8 组 -0.03 m(4 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.391);悬停交接(第 12 波)ro1 对 on: 命中 6 对 6(只在 ro1 命中: r9、r12;只在 on 命中: r7、r10;McNemar p = 1.000);跟踪失败 1 对 2(只在 ro1: r10;只在 on: r9、r12;McNemar p = 1.000);头 3 s 的跟踪器事件合计 27 对 28(ro1 多的 1 组、少的 3 组、相同的 4 组,符号检验 p = 0.625,合计数的二项检验 p = 1.000)。名义结果是分开的(手持命中偏向 ro1,用户的撞前脱靶与交接段的图像行误差偏向 ro0,都不显著),不是“ro1 更差”。
+- **默认开启在仿真里的对照**(三波飞的是同一对二进制:节点 2026-12-29 23:36 构建、桥 2026-12-30 10:36 构建;第 7–9 波是别的构建,跨波不比)。
+  - 第 10 波,ro0(默认开启的律)对 base(桥自己的律):
+    - **用户(20 m @ 5 m/s),ro0 对 base**:命中 9 对 9(真值击中 9 对 9;ro0 命中而 base 脱靶 r7,反之 r8;McNemar p = 1.000);撞前脱靶(都命中的 8 组)-0.09 m(5 组更好 / 3 组更差,符号检验 p = 0.727,符号翻转检验 p = 0.523);都在 3 m 内的 9 组 -0.09 m(6 组更好 / 3 组更差,符号检验 p = 0.508,符号翻转检验 p = 0.371);起飞段 0.3–2.5 s 图像行误差 -0.19 °(10 组更好 / 0 组更差,符号检验 p = 0.002,符号翻转检验 p = 0.002);起飞段 0.3–2.5 s 图像列误差 +0.04 °(3 组更好 / 7 组更差,符号检验 p = 0.344,符号翻转检验 p = 0.135);交接段 2.5–3.0 s 图像行误差 -0.24 °(9 组更好 / 1 组更差,符号检验 p = 0.021,符号翻转检验 p = 0.004);交接段 2.5–3.0 s 图像列误差 -0.18 °(6 组更好 / 4 组更差,符号检验 p = 0.754,符号翻转检验 p = 0.459)。
+    - **验收(8 m @ 2.5 m/s),ro0 对 base**:命中 8 对 8(真值击中 8 对 8;ro0 命中而 base 脱靶 0 组,反之 0 组;McNemar p = 1.000);撞前脱靶(都命中的 8 组)-0.04 m(6 组更好 / 1 组更差 / 1 组持平,符号检验 p = 0.125,符号翻转检验 p = 0.031);起飞段 0.3–2.5 s 图像行误差 -0.06 °(6 组更好 / 2 组更差,符号检验 p = 0.289,符号翻转检验 p = 0.039);起飞段 0.3–2.5 s 图像列误差 +0.01 °(2 组更好 / 4 组更差 / 2 组持平,符号检验 p = 0.688,符号翻转检验 p = 0.500);交接段 2.5–3.0 s 图像行误差 -0.16 °(7 组更好 / 1 组更差,符号检验 p = 0.070,符号翻转检验 p = 0.016);交接段 2.5–3.0 s 图像列误差 -0.02 °(5 组更好 / 3 组更差,符号检验 p = 0.727,符号翻转检验 p = 0.602)。
+    - **手持(10 m @ 6 m/s,相位 −45°),ro0 对 base**:命中 1 对 4(真值击中 1 对 2;ro0 命中而 base 脱靶 r4,反之 r1、r5、r7、r8;McNemar p = 0.375);都在 3 m 内的 8 组 +0.09 m(3 组更好 / 5 组更差,符号检验 p = 0.727,符号翻转检验 p = 0.680);起飞段 0.3–2.5 s 图像行误差 -0.14 °(6 组更好 / 2 组更差,符号检验 p = 0.289,符号翻转检验 p = 0.062);起飞段 0.3–2.5 s 图像列误差 -0.08 °(6 组更好 / 2 组更差,符号检验 p = 0.289,符号翻转检验 p = 0.094);交接段 2.5–3.0 s 图像行误差 +0.14 °(1 组更好 / 7 组更差,符号检验 p = 0.070,符号翻转检验 p = 0.391);交接段 2.5–3.0 s 图像列误差 -0.20 °(4 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.867)。
+  - 第 11 波,出货剖面(on,不带任何参数覆盖)对关掉(off),按块:
+    - **手持(10 m @ 6 m/s,相位 −45°),on 对 off**:命中 5 对 4(真值击中 4 对 4;on 命中而 off 脱靶 r3、r7,反之 r4;McNemar p = 1.000);撞前脱靶(都命中的 3 组)+0.05 m(1 组更好 / 2 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.750);都在 3 m 内的 9 组 -0.06 m(5 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.699);最近点前 3 s 的图像行误差 -0.38 °(10 组更好 / 0 组更差,符号检验 p = 0.002,符号翻转检验 p = 0.002);图像列误差 -0.50 °(7 组更好 / 3 组更差,符号检验 p = 0.344,符号翻转检验 p = 0.094)。
+    - **卡扣(10 m @ 3 m/s,60 m/s,托盘 0.5 s),on 对 off**:命中 4 对 4(真值击中 4 对 4;on 命中而 off 脱靶 0 组,反之 0 组;McNemar p = 1.000);撞前脱靶(都命中的 4 组)-0.03 m(2 组更好 / 2 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.750);最近点前 3 s 的图像行误差 -0.36 °(4 组更好 / 0 组更差,符号检验 p = 0.125,符号翻转检验 p = 0.125);图像列误差 -0.04 °(2 组更好 / 2 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.875)。
+    - **快速无锁(10 m @ 3 m/s,60 m/s),on 对 off**:命中 4 对 4(真值击中 4 对 4;on 命中而 off 脱靶 0 组,反之 0 组;McNemar p = 1.000);撞前脱靶(都命中的 4 组)-0.06 m(3 组更好 / 0 组更差 / 1 组持平,符号检验 p = 0.250,符号翻转检验 p = 0.250);最近点前 3 s 的图像行误差 -0.27 °(4 组更好 / 0 组更差,符号检验 p = 0.125,符号翻转检验 p = 0.125);图像列误差 +0.04 °(2 组更好 / 2 组更差,符号检验 p = 1.000,符号翻转检验 p = 1.000)。
+  手持那一块按写定的判据读:没有看到损失(命中与都在 3 m 内的撞前脱靶都没有显著偏向 off);on 多出的那一架(r3)是一次擦过,按真值击中是 4 对 4,优势只是名义上的。卡扣、快速无锁:没有看到大的故障(两臂全中,4 组只能看出这个)。这一波的读法写在前三组判定行已经看过之后,只是部分的预注册。
+- **悬停交接**(第 11 波的 4 组没有过“没有看到大的故障”的条件:命中判定不一致 3 组,两臂都有超过 3 m 的脱靶;补飞第 12 波的 8 组三臂,与第 11 波的 4 组读成 12 组):
+    - on 对 off,12 组(第 11 波的 4 组加第 12 波的 8 组): 命中 8 对 8(只在 on 命中: r2、r8、r10;只在 off 命中: r1、r4、r9;McNemar p = 1.000);跟踪失败 4 对 3(只在 on: r1、r4、r9;只在 off: r2、r8;McNemar p = 1.000);头 3 s 的跟踪器事件合计 45 对 30(on 多的 6 组、少的 4 组、相同的 2 组,符号检验 p = 0.754,合计数的二项检验 p = 0.105)
+    - 只看第 12 波的 8 组: 命中 6 对 5(只在 on 命中: r8、r10;只在 off 命中: r9;McNemar p = 1.000);跟踪失败 2 对 2(只在 on: r9;只在 off: r8;McNemar p = 1.000);头 3 s 的跟踪器事件合计 28 对 21(on 多的 4 组、少的 3 组、相同的 1 组,符号检验 p = 1.000,合计数的二项检验 p = 0.392)
+    - ro1 对 on,第 12 波的 8 组: 命中 6 对 6(只在 ro1 命中: r9、r12;只在 on 命中: r7、r10;McNemar p = 1.000);跟踪失败 1 对 2(只在 ro1: r10;只在 on: r9、r12;McNemar p = 1.000);头 3 s 的跟踪器事件合计 27 对 28(ro1 多的 1 组、少的 3 组、相同的 4 组,符号检验 p = 0.625,合计数的二项检验 p = 1.000)
+  读法:默认开启在悬停交接里没有显著的损失,但写定的“没有看到损失”也没有满足——它还要求 on 的跟踪失败架数不高于 off,按判据是 4 对 3;按“脱靶超过 3 m”算两臂各 4 架(off 的一架是非目标碰撞后的紧急停车)。都命中的 5 组撞前脱靶名义上偏向 off。这个场景本身受跟踪器限制:交接距离(约 92 m)上检测器的置信度贴着门限,跟踪器丢了目标或重初始化到别的物体,观测器接受了那个框,导引和相机都追着它走。头 3 s 的跟踪器事件 on 多出一半,没有达到显著,也没有机制上的解释(我原先猜是节点的律在交接后转动相机扰动了跟踪器;复核量了两条律下相机的转动,相同,ro1 在头 2.6 s 用的是桥自己的律,事件数与 on 相同,这个猜测不成立)。判据(`tools/hover_failure.py`,读结果之前定的)漏掉两架——off r10、ro1 r7:跟踪器丢了目标之后观测器开环外推到假捕获,量到的视线偏离真值没有持续 0.5 s;判据不改,记在这里。要求观测器(ro1)在这一段也没有收益。
+- **带着指令的返航**:到第 11 波为止带指令的架次全部跳过了返航。写定的四条(任务末尾桥切回自己的律、没有拒收、节点的指令流随任务结束、返航完成)两架都满足:
+  - 用户:命中 0.74 m,返航 returned。桥日志 `executing` 1 次、回到自己律 2 次,拒收 0 条;任务最后一条 `[LESO]` 之后的切换:+0.22 s 回到自己律,+0.74 s 目标视线丢失、锁定保持,+3.01 s 目标视线丢失、锁定保持。节点的有效指令 48 行,最后一行在 `[LESO]` 之后 +0.17 s(捕获那一拍起发的是无效指令);任务中止在 `[LESO]` 之后 +3.25 s(触发之后 +8.08 s、捕获之后 +3.06 s),之后有效指令 0 行,返航全程 MISSION 云台的切换 0 次。返航是从捕获上方约 51 m 接手的:捕获时载具在 55.5 m 还以 20.2 m/s 爬升,中止时 106.5 m、11.2 m/s——刹车保持拦不住 20 m/s 的爬升,这是指令出现之前就有的。
+    - 几何:轨道 20.0 m @ 5.0 m/s、期望速度 40.0 m/s。
+  - 批处理自带的手持场景:命中 0.51 m,返航 returned。桥日志 `executing` 1 次、回到自己律 2 次,拒收 0 条;任务最后一条 `[LESO]` 之后的切换:+0.12 s 回到自己律,+0.64 s 目标视线丢失、锁定保持,+2.66 s 目标视线丢失、锁定保持。节点的有效指令 47 行,最后一行在 `[LESO]` 之后 +0.05 s(捕获那一拍起发的是无效指令);任务中止在 `[LESO]` 之后 +3.23 s(触发之后 +8.11 s、捕获之后 +3.15 s),之后有效指令 0 行,返航全程 MISSION 云台的切换 0 次。返航是从捕获上方约 54 m 接手的:捕获时载具在 54.3 m 还以 19.5 m/s 爬升,中止时 107.9 m、11.5 m/s——刹车保持拦不住 20 m/s 的爬升,这是指令出现之前就有的。
+    - 几何:轨道 8.0 m @ 2.5 m/s、期望速度 30.0 m/s、手的种子随机(365939575)——不是手持对照块的那套 10 m @ 6 m/s、相位 −45°。
+
+
+**3. 测试**(主工作区,剖面默认开启之后重跑:节点包 ctest 27 / 27、静态 37、话题 9、启动两例连跑 3 次;桥包当天另有 ctest 22 / 22):三个测试随剖面的默认值改写:静态 `test_gimbal_command_settings` 钉住剖面里开关为 true、`command_require_observer` 为 false、`topics.gimbal_command` 在 `topics:` 里(声明默认仍是 false);话题测试加 1 例(共 9):打包剖面下的图恰好多出 `/fpv/gimbal_command`,开关从命令行压掉后没有它;启动测试改为两例:剖面原样要看到取自剖面的 `[GIMBAL-CMD]` 行与一次性的“没有订阅者”告警,`gimbal.command_enable:=false` 时什么都不记。私有副本上针对这三个测试的变异(`mutation/`,基线先跑通):静态钉子 5 个全杀(开关改回 false、去掉话题键、要求改成 true、声明默认改成 true、话题改名,各自栽在对应的断言上);节点重建 8 个全杀(发布者恒建、永不建、告警每拍重复、话题写死、`[GIMBAL-CMD]` 换标签、告警推到 6 s、增益与前馈对调、增益多一位小数)。踩到的两处:只构建节点目标时私有 share 里没有剖面,读打包剖面的两个话题用例在基线里就报错;`rsync -a` 保留时间戳,恢复后不 `touch` 就不重编。
+
+**4. 顺带看到的既有问题**(与这次的决定无关,都没有在这次改;根因、修法与风险记在证据目录 README 的“结果”里):(1) 捕获判定只看尺度无关距离:跟踪器重初始化让框尺寸跳 24% 时,η 估计把台阶当成接近,尺度无关距离坍缩,在真值 25 m 处判了捕获(第 10 波 ro0 用户 r8,脱靶 8.48 m;第 7–9 波的同一指令臂在用户场景 27 架里没有过)。修法:捕获判定另要一个“框在变大”的见证(与 `min_vision_range` 的做法一样),或让 η 的门挡掉重初始化带来的尺寸台阶;动的是导引核心(金表、捕获时序),要单独做。(2) 用户场景在三个臂里都没过它自己的判据(命中架的撞前脱靶中位 0.63 / 0.51 / 0.645 m,判据 ≤ 0.50 m):几何贴着判据。(3) 节点量到的视线比真值高约 0.39°(只在 ro0 用户 r1 一架上量过),把框对到光轴上的律因此让气球离光轴约 0.4°。(4) 悬停交接的失败是跟踪器的:丢失后重初始化到别的物体,观测器接受了那个框;12 组里两臂各有 4 架。
+
+**5. 遗留**:
+
+- **剖面默认开启(2026-12-30)**:主剖面里 `gimbal.command_enable` 为 true、`topics.gimbal_command` 入表,声明默认仍是 false;`gimbal.command_require_observer` 经第 10 波(三个场景)与第 12 波(悬停交接)的对照保持 false。图像行误差的改善是实的;命中率和撞前脱靶在仿真里既没有稳定的收益,也没有稳定的损失(实现文档 §6 的第 10–12 波)。主剖面就是真机剖面——真机带着指令飞之前,实现文档 §7 的门槛都还没有关;仿真器的相机对速率指令几乎没有滞后,真机 C20S 对带前馈的速率指令的响应没有飞过。
+
+- **悬停交接受跟踪器限制**:12 组里脱靶超过 3 m 的两臂是 4 对 4 架,都是跟踪器丢了目标或重初始化到别的物体,导引和相机追着它走;带指令时头 3 s 的跟踪器事件多出一半(45 对 30,二项检验 p = 0.105),没有达到显著,也没有机制上的解释(两条律下相机在交接后的转动相同);都命中的 5 组撞前脱靶名义上偏向关掉的那一臂(0 组更好 / 4 组更差 / 1 组持平)。
+
+- **手持那一块只读到“没有看到损失”**:第 11 波 10 组命中 on 5 / 10 对 off 4 / 10(McNemar p = 1.000;on 多出的那一架是擦过,按真值击中是 4 对 4),都在 3 m 内的撞前脱靶 -0.06 m(5 组更好 / 4 组更差,符号检验 p = 1.000,符号翻转检验 p = 0.699);同一个种子在两批里的结果并不重复,10 组只能看出大的效果。
+
+- **三个云台参数已移进 `gimbal:` 组(2026-12-30)**:`gimbal.use_gimbal`、`gimbal.gimbal_window_min_deg`、`gimbal.gimbal_window_keep_frac`(原 `camera.use_gimbal`、`controller.gimbal_window_min_deg`、`controller.gimbal_window_keep_frac`;叶名、声明默认、取值都没变)。旧名节点不再声明,带了也不出声地被忽略:带旧名的剖面副本或 `--param` 写法既不报错也不生效。
+
+- **既有问题,2026-12-30 的数据里看到、没有改**:(1)捕获判定只看尺度无关距离——跟踪器重初始化让框尺寸跳了 24 % 时 η 估计把它当成接近,距离估计坍缩,在真值 25 m 处判了捕获(第 10 波 ro0 用户 r8,脱靶 8.48 m;与云台律无关,重初始化在三个臂里都有);可能的修法是给捕获判定加一个“框在变大”的见证,动的是导引核心,要单独做。(2)用户场景三个臂都没过它自己的判据(命中架的撞前脱靶中位 0.63 / 0.51 / 0.645 m,判据 ≤ 0.50 m)。(3)节点量到的视线比真值高约 0.39°(只在一架上量过)。
+
+**真机上还没关的门槛**(实现文档 §7;主剖面 2026-12-30 起指令是开的,它就是真机剖面):实测镜头内参写进两份 yaml;真机跟踪器跟得上的画面速度,它定 `gimbal.error_rate_max`(真机焦距约是仿真器的两倍,增益不要再往上加);锁定在底座转动下的残差,它定 `gimbal.body_feedforward`;带真实飞控的闭环;节点与桥用同一个时钟;飞后检查看桥日志里**有没有** `executing`(一条都没执行时两行切换日志都不出现)。
+
+### P19(2026-12-30):三个云台参数移进 `gimbal:` 组
+
+**0. 用户指令**:“请将camera.use_gimbal, controller.gimbal_window_min_deg和controller.gimbal_window_keep_frac参数,移至gimbal组中”。证据目录 `~/workspace/gimbal_group_move_20261230/`(改动前的备份 `before/`、主工作区的构建与测试日志、变异日志、两架冒烟飞行)。未提交。
+
+**1. 改动**:组名变了,叶名、声明默认、取值都没变(表由 `later_waves.py` 从节点源码与三份剖面生成)。
+
+| 原名 | 新名 | 声明默认 | 主剖面 | harness | 台架 |
+|---|---|---|---|---|---|
+| `camera.use_gimbal` | `gimbal.use_gimbal` | false | true | true | true |
+| `controller.gimbal_window_min_deg` | `gimbal.gimbal_window_min_deg` | 0.0 | 45.0 | 20.0 | — |
+| `controller.gimbal_window_keep_frac` | `gimbal.gimbal_window_keep_frac` | 0.5 | 0.5 | 0.5 | — |
+
+- 节点 `src/interceptor_node.cpp`:三个 `declare_parameter` 挪到 `gimbal:` 块,排在指令律的五个参数之前;读回的名字跟着改,读回的位置、次数和控制器里的用法都没动。命令律加载时那条“没有相机位姿”的告警写的是新名。
+- 三份剖面:键从 `camera:` / `controller:` 块挪到 `gimbal:` 块。主剖面原来就有 `gimbal:` 块,三个键排在最前;harness 与台架两份原来没有,新建(排在 `camera:` 之后)。逐键核对过:除了这三个键换了组,其余键与取值不变(主剖面 140、harness 110、台架 77 个键)。
+- `gimbal:` 块现在的八个键与顺序:`use_gimbal`、`gimbal_window_min_deg`、`gimbal_window_keep_frac`、`command_enable`、`tracking_gain`、`error_rate_max`、`body_feedforward`、`command_require_observer`。
+- **旧名不再有任何地方读**。节点对一个不声明的键不出声地忽略:带旧名的剖面副本或 `--param camera.use_gimbal=…` 这样的写法既不报错也不生效——相机会按固定安装算,MISSION 窗口是关的。静态测试 `test_gimbal_group` 钉住节点与三份剖面里都没有旧名。
+- 一并改的外部引用:apm_bridge 两份剖面里“成对修改”的注释;betaflight 任务脚本单测里的两个夹具(只是样本数据,任务脚本本身不读这三个键);被 git 忽略的本地回放工具 `tools/airsim_diag/replay_ctrl/`(`replay_ctrl.cpp` 新旧名都读,`gen_cfg.py` 在新名旁边同时输出旧名,当前头文件一代的二进制放在 `gen_20261230/`;那个目录的 `build.sh` 按它的 README 不能在该目录里跑,我跑过一次,它只改写了 `header_md5.txt`,已按保存的对照头文件逐字节复核后恢复)。历史飞行的参数快照带着旧名,不受影响。
+
+**2. 测试与变异**:主工作区(重建之后的节点):节点包 ctest 27 / 27、静态 38 例、话题 9、启动三例,连跑 3 次;betaflight 的任务脚本单测 210。随这次移动改的测试:静态加 `test_gimbal_group`(三个键各声明一次、声明默认与控制器自己的成员相同、各读回恰好一次并送到用它们的地方、标志先读回再被两个读者用、三个键一起声明在 `gimbal:` 块且排在指令律之前、主剖面 `gimbal:` 块恰好是这八个键且顺序如此、三份剖面的取值、节点与三份剖面里都没有旧名);启动加第三例(`gimbal.use_gimbal:=false`:记录照旧、那条告警恰好一次),原样那一例多一条“没有这条告警”。变异在私有副本上(`~/workspace/gimbal_command_default_20261230/mutation/run_p19.py`,日志在同目录;基线先跑通):静态 11 个全杀,都由 `test_gimbal_group` 杀在对应的断言上(节点改回旧名那一个另被三个旧用例杀)——节点改回旧名、主剖面把键挪回 `camera:`、保留比例的声明默认改成 0.4、窗口下限读两次、声明顺序对调、harness 的窗口改成 45、标志的读回挪到它的读者之后、台架剖面多出窗口键、控制器的成员默认漂移、台架的 `use_gimbal` 改成 false、主剖面的窗口改成 44;节点重建 2 个全杀,都由启动测试杀(标志写死为 true:覆盖成 false 的那一例没有告警;写死为 false:原样那一例出现了告警)
+
+**3. 冒烟**(出货剖面、重建后的节点、没有参数覆盖,只装真机的偏航环;`--no-return`):用户场景:命中(最近 0.46 m、撞前脱靶 0.57 m);节点日志里“gimbal.use_gimbal false”的告警 0 条、旧名 0 处,`gcmd valid=1` 48 行;桥日志 `executing` 1 次、拒收 0 条;这一架的参数快照里 `gimbal:` 块的键是 `body_feedforward`、`command_enable`、`command_require_observer`、`error_rate_max`、`gimbal_window_keep_frac`、`gimbal_window_min_deg`、`tracking_gain`、`use_gimbal`(快照按键名排序);验收场景:命中(最近 0.34 m、撞前脱靶 0.35 m);节点日志里“gimbal.use_gimbal false”的告警 0 条、旧名 0 处,`gcmd valid=1` 50 行;桥日志 `executing` 1 次、拒收 0 条;这一架的参数快照里 `gimbal:` 块的键是 `body_feedforward`、`command_enable`、`command_require_observer`、`error_rate_max`、`gimbal_window_keep_frac`、`gimbal_window_min_deg`、`tracking_gain`、`use_gimbal`(快照按键名排序)。飞行的参数快照由任务脚本从剖面生成:三个键在 `gimbal:` 块里,`camera:` 与 `controller:` 块里没有它们。
+
+窗口那两个键在飞行里没有可以直接看的读数(设置器只做钳位、不记日志):它们靠静态钉子(读回恰好一次、送进 `set_gimbal_window`、剖面取值与两份桥剖面的配对)。`gimbal.use_gimbal` 有运行时的证据:启动测试用 `gimbal.use_gimbal:=false` 覆盖时节点打出那条告警,按剖面原样启动时没有这条告警。

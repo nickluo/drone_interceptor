@@ -24,6 +24,7 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <quadrotor_msgs/msg/control_command.hpp>
+#include <quadrotor_msgs/msg/gimbal_command.hpp>
 #include <mavros_msgs/msg/extended_state.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -43,6 +44,7 @@
 #include "camera_pose_history.h"
 #include "imu_strapdown.h"
 #include "advanced_hybrid_controller.h"
+#include "gimbal_command.h"
 #include "leso_guidance.h"
 
 class InterceptorNode : public rclcpp::Node {
@@ -180,6 +182,16 @@ private:
     // the control rate; empty topic disables). Layout is documented at the publish site in the .cpp.
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr leso_debug_pub_;
     std::string leso_debug_topic_;
+    // MISSION gimbal pitch law (gimbal_command.h): the joint rate apm_bridge executes in MISSION
+    // while the command is valid and fresh. No publisher = off, the bridge's own law.
+    rclcpp::Publisher<quadrotor_msgs::msg::GimbalCommand>::SharedPtr gimbal_cmd_pub_;
+    GimbalCommandParams gimbal_cmd_params_;
+    bool gimbal_cmd_enable_ = false;
+    bool gimbal_cmd_require_observer_ = false;
+    double gcmd_last_box_time_ = std::numeric_limits<double>::quiet_NaN();   // node clock, when the last frame with a box arrived
+    double gcmd_last_box_frame_ = -1.0;                                    // that frame's arrival time in the cache
+    double gimbal_pose_arrival_ = std::numeric_limits<double>::quiet_NaN(); // node clock, when the last /fpv/gimbal message arrived
+    rclcpp::TimerBase::SharedPtr gimbal_cmd_warn_timer_;                      // one shot: no subscriber on the command topic
     bool leso_vertical_pn_ = true;    // elevation PN as the vertical law
     bool leso_el_along_los_ = false;  // ... with its along-LOS part added (LesoInput::el_along_los)
     double leso_aim_drop_ = 0.0;       // m, aim below the visual centre

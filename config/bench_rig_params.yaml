@@ -98,6 +98,9 @@ interceptor_node:
       #               are validated, lens distortion is NOT modeled).
       fov_deg: 72.0
       # intrinsics: [1057.3, 0.0, 768.0, 0.0, 1057.3, 480.0, 0.0, 0.0, 1.0]
+
+    # The camera on its pitch gimbal
+    gimbal:
       # Semi-strapdown single-axis pitch gimbal: servo keeps the boresight near-horizontal in the
       # world frame regardless of body pitch (with servo lag). The ACTUAL camera-to-world orientation
       # q_C_W is published on /fpv/gimbal (sensor_msgs/Imu, orientation = camera->world quaternion) —

@@ -53,7 +53,9 @@ attitude_increment_inserter.h  — simulator attitude increments, inserted at th
 - **Thread safety**: `std::mutex`; lock order `vision_mtx_` -> `leso_mtx_` on the bbox path, `leso_mtx_` alone in the timer
 - **Topics** (all names overridable via `topics.*` params): imu=`/mavros/imu/data`, bbox=`/fpv/target_bbox`,
   gimbal=`/fpv/gimbal`, mission_launch=`/fpv/tracker_trigger`, mission=`/fpv/mission_start`,
-  control=`/fpv/control_command`, mission_state=`/fpv/mission_state`
+  control=`/fpv/control_command`, mission_state=`/fpv/mission_state`, and - only while
+  `gimbal.command_enable` is true (on in the profile since 2026-12-30) - gimbal_command=`/fpv/gimbal_command`
+  (`quadrotor_msgs/msg/GimbalCommand`)
 - **Radar relay (optional, `radar.enable`, off by default; never flown with this guidance - ROS harness only)**:
   `/fpv/radar/target` + `/fpv/radar/interceptor` (`nav_msgs/Odometry`, world ENU, `header.stamp` = measurement
   epoch) paired by stamp into a delay-compensated relative vector and its measured velocity: the mid-course
@@ -92,6 +94,9 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 |------|---------|
 | `src/leso_guidance.h` | The observer stack: `MultiRateLESO3`, `EtaSlopeEstimator`, `LesoStack` (header-only) |
 | `src/advanced_hybrid_controller.h` | `AdvancedHybridController` — the guidance laws + thrust allocation (header-only) |
+| `src/gimbal_command.h` | The MISSION gimbal pitch law: the joint angle to the plane's nearest point to the sight line and its feed-forwards, as a rate for apm_bridge (header-only; the node alone includes it) |
+| `test/gimbal_command_test.cpp` | The law: the joint angle, the signs, the feed-forwards as central differences, the error-rate bound, the clamp, the reference's sticky validity, the pose-age gate |
+| `doc/gimbal_command_implementation.md` | The MISSION gimbal command (P17): why not the world elevation, the law, the node's publish, the bridge executor, the real-gimbal bench and the simulator batches |
 | `src/interceptor_node.h` | Node class declaration (members, nested cache/sample structs) |
 | `src/interceptor_node.cpp` | Node method definitions + `main()` |
 | `src/utils.h` | MissionStateMachine, fixed-size Eigen aliases, `clamp` (header-only) |
@@ -106,6 +111,11 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 | `prototype/sim_test_leso.py`, `prototype/leso_core.py` | The 2026-11 pure-Python design of the observer, closed loop (not a mirror of the C++ stack) |
 | `prototype/run_scenario.sh` | One-shot scenario runner: launches the node, drives it, prints the summary |
 | `test/guidance_chain_test.cpp`, `test/guidance_chain_golden.h` | Bit identity of the observer stack and the controller on five synthetic engagements in closed loop, through a restatement of the node's leso glue (the restatement's limits are in the test's header) |
+| `test/controller_camera_hold_test.cpp` | The camera-azimuth hold from the observer's activation on (`controller.yaw_hold_rate_max` / `yaw_hold_twist_frac` / `lateral_rate_max`; all 0 = the former law bit for bit) and `cameraAzimuthRate` |
+| `test/attitude_decoupling_bench.cpp`, `test/attitude_decoupling_golden.h` | The hold's closed-loop bench on the golden test's Engagement; a law-on golden |
+| `test/so3_spec_reference.h`, `test/so3_spec_reference_test.cpp` | The spec `doc/so3_decoupled_control_spec.md` as a reference implementation, its Test 2 against the flying tail, and the flying tail pinned bit for bit on `compute_control` |
+| `test/derotation_shake_test.cpp` | The node's de-rotation under a roll and pitch shake (the spec's Test 1) and the negative controls that must fail |
+| `doc/so3_decoupled_implementation.md` | The spec assessed clause by clause, the roll/azimuth coupling of the pitch-only gimbal, the hold and what it costs in flight |
 
 ## Pitfalls
 
@@ -118,3 +128,21 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
   (1920x1200 / 71.51°) while `airsim_settings.json`'s camera "0" is 1536x960 / 72° - the AirSim mission
   writes the simulator camera into the node's profile; the bridge and the tracker carry their own copy of it
 - `Eigen` is not declared in `package.xml` — rosdep won't install it; manual system install required
+- The camera-azimuth hold (2026-12-29) is off in every profile for a reason: in the simulator the
+  world-vertical hold points better and misses wider (acceptance, 8 pairs: camera error -0.59 deg,
+  pre-strike miss +0.20 m); the thrust-axis rotation cuts the camera error 40-60 % only with the
+  vehicle's yaw loop provisioned, and the hits and the pre-strike miss do not improve with it; the
+  0.5 rad/s lateral cap is not flyable in the turning geometries. Pointing is not what limits the
+  pre-strike miss. See AGENTS.md "Camera-azimuth hold" and `doc/so3_decoupled_implementation.md`.
+- Rotations join the body rates in the BODY frame: a world-frame rotation vector added to the body
+  rates is a different rotation (the first version of the hold's thrust-axis part moved the thrust axis).
+- The MISSION gimbal command (2026-12-29, `gimbal.command_enable`, on in the profile since 2026-12-30) targets the
+  plane's point nearest the sight line, never the camera's world elevation: a pitch-only joint cannot
+  correct the elevation change a body rotation causes, and a fade towards the zenith deadlocks at the
+  AIM pose. Its gain is bounded by what the tracker can follow: gain x row offset is image motion,
+  and at gain 6 the simulator's tracker lost the balloon and the command ran away - hence
+  `gimbal.error_rate_max` (15 deg/s). Pass `--param name=value` to the mission script, never
+  `name:=value`. The camera-on-gimbal parameters live in the `gimbal:` block (`gimbal.use_gimbal`,
+  `gimbal.gimbal_window_min_deg`, `gimbal.gimbal_window_keep_frac`; moved there on 2026-12-30 - the
+  former `camera.` / `controller.` names are ignored silently). See AGENTS.md "MISSION gimbal
+  command from the guidance node" and `doc/gimbal_command_implementation.md`.

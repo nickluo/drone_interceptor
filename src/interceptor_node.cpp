@@ -63,7 +63,7 @@ InterceptorNode::InterceptorNode() : Node("interceptor_node") {
     // driver / AirSim: a sensor_msgs/Imu whose orientation field is the camera-to-world
     // quaternion q_C_W (camera attitude in world/ENU). angular_velocity and orientation_covariance
     // are not consumed by this node; they are populated
-    // by the publisher for contract consistency. Only consumed when camera.use_gimbal is true.
+    // by the publisher for contract consistency. Only consumed when gimbal.use_gimbal is true.
     gimbal_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
         this->get_parameter("topics.gimbal").as_string(), rclcpp::SensorDataQoS(),
         std::bind(&InterceptorNode::gimbal_callback, this, std::placeholders::_1), sub_options);
@@ -86,6 +86,28 @@ InterceptorNode::InterceptorNode() : Node("interceptor_node") {
     }
     mission_state_pub_ = this->create_publisher<std_msgs::msg::Bool>(
         this->get_parameter("topics.mission_state").as_string(), 10);
+    if (gimbal_cmd_enable_) {
+        const std::string gimbal_cmd_topic = this->get_parameter("topics.gimbal_command").as_string();
+        gimbal_cmd_pub_ = this->create_publisher<quadrotor_msgs::msg::GimbalCommand>(
+            gimbal_cmd_topic, rclcpp::QoS(rclcpp::KeepLast(10)).best_effort());
+        RCLCPP_INFO(this->get_logger(),
+            "[GIMBAL-CMD] topic=%s gain=%.1f ff=%.2f requireObserver=%d: the MISSION gimbal rates "
+            "apm_bridge executes (its own line-of-sight law while this command is invalid or stale)",
+            gimbal_cmd_topic.c_str(), gimbal_cmd_params_.gain, gimbal_cmd_params_.body_ff,
+            (int)gimbal_cmd_require_observer_);
+        // A bridge older than this command, or one with gimbal.mission_command_from_interceptor
+        // false, subscribes to nothing: the camera then silently runs the bridge's own law while
+        // this node logs a command nobody executes. Said once, after the graph has settled.
+        gimbal_cmd_warn_timer_ = this->create_wall_timer(std::chrono::seconds(2),
+            [this, gimbal_cmd_topic]() {
+                gimbal_cmd_warn_timer_->cancel();
+                if (gimbal_cmd_pub_->get_subscription_count() == 0)
+                    RCLCPP_WARN(this->get_logger(),
+                        "[GIMBAL-CMD] no subscriber on %s: apm_bridge is older than the gimbal command or has "
+                        "gimbal.mission_command_from_interceptor false - the bridge's own law is moving the camera",
+                        gimbal_cmd_topic.c_str());
+            });
+    }
 
     if (radar_enable_) {
         radar_target_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
@@ -121,6 +143,9 @@ void InterceptorNode::declare_parameters() {
     this->declare_parameter<std::string>("topics.mission", "/fpv/mission_launch");
     this->declare_parameter<std::string>("topics.control", "/fpv/control_command");
     this->declare_parameter<std::string>("topics.mission_state", "/fpv/mission_state");
+    // the joint rate for the gimbal executor (apm_bridge), published while a mission is active once
+    // gimbal.command_enable is set (see the gimbal block below)
+    this->declare_parameter<std::string>("topics.gimbal_command", "/fpv/gimbal_command");
     this->declare_parameter<int>("camera.width_px", 640);
     this->declare_parameter<int>("camera.height_px", 480);
     // Intrinsics source — exactly one must be valid (see resolve_camera_intrinsics):
@@ -130,11 +155,6 @@ void InterceptorNode::declare_parameters() {
     //               Takes precedence when both are set. No lens-distortion model.
     this->declare_parameter<double>("camera.fov_deg", 0.0);
     this->declare_parameter<std::vector<double>>("camera.intrinsics", std::vector<double>{});
-    // Semi-strapdown single-axis pitch gimbal. R_b2c_ is rebuilt from the measured q_C_W
-    // (/fpv/gimbal) every frame; until the first gimbal message arrives it keeps its initial
-    // value, which models the launcher mount: camera pitched -90 deg (optical axis along the
-    // body +Z, pointing up).
-    this->declare_parameter<bool>("camera.use_gimbal", false);
     this->declare_parameter<double>("physics.g", 9.81);
     this->declare_parameter<double>("controller.K_att", 9.0);
     this->declare_parameter<double>("controller.K_yaw", 5.0);
@@ -218,8 +238,25 @@ void InterceptorNode::declare_parameters() {
     // Heading-rate limit (rad/s): the pitch-only camera yaws with the body and the tracker can
     // only follow a bounded image sweep. 0 = only physics.max_body_rate applies.
     this->declare_parameter<double>("controller.max_yaw_rate", 0.0);
-    this->declare_parameter<double>("controller.gimbal_window_min_deg", 0.0);
-    this->declare_parameter<double>("controller.gimbal_window_keep_frac", 0.5); // fraction of the vertical half-FOV kept clear
+    // Camera-azimuth hold from the observer's activation on (see
+    // AdvancedHybridController::set_yaw_hold_rate_max): the launch quarantine's roll compensation
+    // for the rest of the mission. The camera sits on a pitch joint, so the body carries its
+    // azimuth: the tilt channel's own rotation (a bank, a pitch-over with bank on) swings the
+    // camera azimuth, the tracker's box lags that image motion, and the lagging bearing reaches
+    // the observer as a false line-of-sight rate. The hold turns the body against that swing
+    // within this budget (rad/s); the heading error law keeps controller.max_yaw_rate. 0 = off.
+    this->declare_parameter<double>("controller.yaw_hold_rate_max", 0.0);
+    // 0..1: the share of the hold put on a rotation about the thrust axis, which never moves the
+    // thrust axis (the camera follows it at 0.45-0.92 rad/s per rad/s where it flies, not at all
+    // with the camera on the axis; the image rolls with it). What is left goes on a rotation
+    // about the world vertical - which turns the thrust vector's azimuth with the camera - within
+    // (1 - this) x budget, and only while it can cancel the swing. 0 = the whole hold on the
+    // world vertical (the launch quarantine's form); 1 = the thrust axis left alone.
+    this->declare_parameter<double>("controller.yaw_hold_twist_frac", 0.0);
+    // rad/s, slew cap on the lateral tilt reference from the observer's activation on: the camera
+    // azimuth swings with the lateral slew, so this bounds the image motion the tracker follows.
+    // It also slows the bank reversals the terminal phase needs. 0 = controller.max_att_rate alone.
+    this->declare_parameter<double>("controller.lateral_rate_max", 0.0);
     // The axial push along the three-dimensional sight line while the target is above (see
     // AdvancedHybridController::set_axial_along_los): accelerating toward it also builds the climb.
     this->declare_parameter<bool>("controller.axial_along_los", false);
@@ -410,6 +447,31 @@ void InterceptorNode::declare_parameters() {
     this->declare_parameter<int>("radar.reintercept_max", 2);            // max re-intercept attempts (total terminal passes = 1 + this)
     this->declare_parameter<double>("radar.reintercept_kill_range", 1.0);// m; if the closest approach was <= this, treat as a clean hit (don't re-attempt). 0 = always re-attempt.
     this->declare_parameter<double>("radar.reintercept_min_range", 15.0);// m; re-engage only once radar shows the target back beyond this standoff (clean re-approach). 0 = immediate.
+
+    // ---- The camera on its pitch gimbal -------------------------------------------------------
+    // Semi-strapdown single-axis pitch gimbal. With gimbal.use_gimbal, R_b2c_ is rebuilt from the
+    // measured q_C_W (/fpv/gimbal) every frame; until the first gimbal message arrives it keeps its
+    // initial value, which models the launcher mount: camera pitched -90 deg (optical axis along the
+    // body +Z, pointing up). Without it the mount stays at that value.
+    this->declare_parameter<bool>("gimbal.use_gimbal", false);
+    // The MISSION window of that gimbal (AdvancedHybridController::set_gimbal_window): the body
+    // carries the camera's azimuth, the joint only its place in the body's x-z plane, so nose-up
+    // (axial braking) is limited to keep gimbal_window_keep_frac of the vertical half-FOV clear
+    // between the target and the bottom of the image. 0 = off. The bridge holds the camera inside
+    // the same window: its gimbal.pitch_mission_max is 90 - gimbal_window_min_deg; the two profiles
+    // are changed together.
+    this->declare_parameter<double>("gimbal.gimbal_window_min_deg", 0.0);
+    this->declare_parameter<double>("gimbal.gimbal_window_keep_frac", 0.5); // fraction of the vertical half-FOV kept clear
+    // MISSION gimbal pitch law: in MISSION this node commands the pitch joint's rate - onto the
+    // plane's point nearest the sight line - and apm_bridge executes the command in place of its own
+    // image-row law while it is valid and fresh (its gimbal.mission_command_from_interceptor). The
+    // law is gimbal_command.h; its rate is clamped at the executor's own limit (gimbal.tracking_max_rate
+    // there).
+    this->declare_parameter<bool>("gimbal.command_enable", false);
+    this->declare_parameter<double>("gimbal.tracking_gain", gimbal_cmd_params_.gain);
+    this->declare_parameter<double>("gimbal.error_rate_max", gimbal_cmd_params_.error_rate_max);
+    this->declare_parameter<double>("gimbal.body_feedforward", gimbal_cmd_params_.body_ff);
+    this->declare_parameter<bool>("gimbal.command_require_observer", false);
 }
 
 void InterceptorNode::load_parameters() {
@@ -432,7 +494,7 @@ void InterceptorNode::load_parameters() {
                    0.0,  0.0, -1.0,
                    1.0,  0.0,  0.0;
     g_ = this->get_parameter("physics.g").as_double();
-    use_gimbal_ = this->get_parameter("camera.use_gimbal").as_bool();
+    use_gimbal_ = this->get_parameter("gimbal.use_gimbal").as_bool();
     // Initial body->camera mount: pitch -90 deg (optical axis along body +Z, up) — the
     // launcher pose. In gimbal mode /fpv/gimbal overwrites R_b2c_ every frame; a fixed
     // mount keeps this value.
@@ -578,12 +640,15 @@ void InterceptorNode::load_parameters() {
         this->get_parameter("controller.a_lat_bank_start_deg").as_double(),
         this->get_parameter("controller.a_lat_bank_end_deg").as_double());
     controller_->set_gimbal_window(
-        this->get_parameter("controller.gimbal_window_min_deg").as_double(),
-        this->get_parameter("controller.gimbal_window_keep_frac").as_double());
+        this->get_parameter("gimbal.gimbal_window_min_deg").as_double(),
+        this->get_parameter("gimbal.gimbal_window_keep_frac").as_double());
     controller_->set_axial_along_los(this->get_parameter("controller.axial_along_los").as_bool());
     controller_->set_axial_speed_floor_frac(this->get_parameter("controller.axial_speed_floor_frac").as_double());
     controller_->set_axis_drag_coeff(this->get_parameter("controller.axis_drag_coeff").as_double());
     controller_->set_max_yaw_rate(this->get_parameter("controller.max_yaw_rate").as_double());
+    controller_->set_yaw_hold_rate_max(this->get_parameter("controller.yaw_hold_rate_max").as_double());
+    controller_->set_yaw_hold_twist_frac(this->get_parameter("controller.yaw_hold_twist_frac").as_double());
+    controller_->set_lateral_rate_max(this->get_parameter("controller.lateral_rate_max").as_double());
     gyro_attitude_during_mission_ = this->get_parameter("estimation.gyro_attitude_during_mission").as_bool();
     const std::vector<double> bias = this->get_parameter("imu_bias").as_double_array();
     if (bias.size() == 3) {
@@ -704,6 +769,9 @@ void InterceptorNode::load_parameters() {
             "win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f "
             // the scale-free range (ownship closing speed / expansion; no width) and the speed laws read on it
             "Rwin=%.2f imgFloor=%.1f launchV=%.1f termR=%.1f imgSlope=%.4f "
+            // the camera-azimuth hold (budget / thrust-axis share) and the lateral slew cap from the
+            // observer's activation on (0 = off)
+            "hold=%.2f/%.2f lat=%.2f "
             // the controller values a profile that omits them runs at the declared (former)
             // defaults for: bank taper, the standing start's climb bound, and the
             // ground launch's five quarantine settings (launch.*, 0 = the law as before)
@@ -726,6 +794,9 @@ void InterceptorNode::load_parameters() {
             launch_ceiling,
             terminal_range,
             slope,
+            this->get_parameter("controller.yaw_hold_rate_max").as_double(),
+            this->get_parameter("controller.yaw_hold_twist_frac").as_double(),
+            this->get_parameter("controller.lateral_rate_max").as_double(),
             this->get_parameter("controller.turn_radius_cap_factor").as_double(),
             this->get_parameter("controller.a_lat_bank_start_deg").as_double(),
             this->get_parameter("controller.a_lat_bank_end_deg").as_double(),
@@ -758,6 +829,25 @@ void InterceptorNode::load_parameters() {
     const double radar_yaw_off = this->get_parameter("radar.yaw_offset_deg").as_double() * M_PI / 180.0;
     radar_R_yaw_ = Eigen::AngleAxisd(radar_yaw_off, Eigen::Vector3d::UnitZ()).toRotationMatrix();
     vision_locked_ = !radar_enable_;
+
+    // MISSION gimbal pitch law (gimbal_command.h)
+    gimbal_cmd_enable_ = this->get_parameter("gimbal.command_enable").as_bool();
+    gimbal_cmd_params_.gain = this->get_parameter("gimbal.tracking_gain").as_double();
+    gimbal_cmd_params_.error_rate_max = this->get_parameter("gimbal.error_rate_max").as_double();
+    gimbal_cmd_params_.body_ff = this->get_parameter("gimbal.body_feedforward").as_double();
+    gimbal_cmd_require_observer_ = this->get_parameter("gimbal.command_require_observer").as_bool();
+    if (!std::isfinite(gimbal_cmd_params_.gain) || gimbal_cmd_params_.gain <= 0.0)
+        throw std::invalid_argument("gimbal tracking gain must be finite and positive");
+    if (!std::isfinite(gimbal_cmd_params_.error_rate_max) || gimbal_cmd_params_.error_rate_max <= 0.0)
+        throw std::invalid_argument("gimbal error rate max must be finite and positive");
+    // the law's inputs are the camera pose: without it (gimbal.use_gimbal false) every command is
+    // published invalid, and the bridge's own law moves the camera
+    if (gimbal_cmd_enable_ && !use_gimbal_)
+        RCLCPP_WARN(this->get_logger(),
+            "gimbal.command_enable is true with gimbal.use_gimbal false: the MISSION gimbal command needs the "
+            "camera pose and will be published as invalid");
+    if (!std::isfinite(gimbal_cmd_params_.body_ff) || gimbal_cmd_params_.body_ff < 0.0 || gimbal_cmd_params_.body_ff > 1.0)
+        throw std::invalid_argument("gimbal body feed-forward must be finite in [0, 1]");
 }
 
 // Resolve the pinhole intrinsics (no distortion model). camera.intrinsics — the 9-element
@@ -1397,6 +1487,7 @@ void InterceptorNode::control_timer_callback() {
     Eigen::Vector3d gyro = Eigen::Vector3d::Zero();
     Eigen::Quaterniond gimbal_q_now = Eigen::Quaterniond::Identity();
     bool gimbal_rcvd = false;
+    double gimbal_pose_arrival = std::numeric_limits<double>::quiet_NaN();
     Eigen::Vector3d own_vel_now = Eigen::Vector3d::Zero();
     Eigen::Vector3d a_world_now = Eigen::Vector3d::Zero();
     double f_axis_now = std::numeric_limits<double>::quiet_NaN();   // accelerometer, body up axis (m/s^2)
@@ -1408,6 +1499,7 @@ void InterceptorNode::control_timer_callback() {
         gyro = latest_gyro_;
         gimbal_q_now = latest_gimbal_q_;
         gimbal_rcvd = gimbal_received_;
+        gimbal_pose_arrival = gimbal_pose_arrival_;
         own_vel_now = own_vel_;
         a_world_now = latest_a_world_;
         f_axis_now = latest_f_axis_;   // the launch latch release looks at it (held launch only)
@@ -1453,6 +1545,73 @@ void InterceptorNode::control_timer_callback() {
     // Measured body rates for the attitude-loop diagnostic log: the gyro directly (the former
     // Euler finite-difference wrapped at the representation singularity).
     const double rate_roll = gyro.x(), rate_pitch = gyro.y(), rate_yaw = gyro.z();
+
+    // m: the terminal phase. Inside this range a lost box is the terminal dropout (COAST, then
+    // level-and-hold, below); the MISSION gimbal command reads it too.
+    const double coast_range = 12.0;
+
+    // ---- MISSION gimbal pitch command ----------------------------------------------------------
+    // The joint rate apm_bridge executes while it is valid and fresh (gimbal_command.h), published
+    // on every tick of an active mission that gets this far - past the timer's own early returns
+    // (no usable cache), which publish nothing and let the bridge's own law take over by its
+    // timeout. The command is valid while a box arrived within kGimbalCommandVisionTimeout, the
+    // camera pose within kGimbalCommandPoseTimeout, and the tick is neither the capture hold nor
+    // the terminal dropout (both return below, before the observer's step: there its output is
+    // frozen, with the terminal rates, and the feed-forward would slew the camera on them); an
+    // invalid command is published as such, so the bridge returns to its own law at once, as it
+    // did before the command existed. The reference is the sight line the guidance flies: the
+    // observer's once it is active, before that the measured one carried to now. The body
+    // rotation the feed-forward reads is the previous tick's published command.
+    if (gimbal_cmd_pub_) {
+        // The time of the last frame that carried a box: a frame without one does not refresh
+        // it, so the command stays valid for kGimbalCommandVisionTimeout after the last good frame
+        // and drops then, whether the tracker went quiet or reports the target lost. (A new frame
+        // is told by the cache's arrival time, as the fly-through history below does.)
+        if (cache.has_bbox && cache.update_time != gcmd_last_box_frame_) {
+            gcmd_last_box_frame_ = cache.update_time;
+            gcmd_last_box_time_ = now.seconds();
+        }
+        // before the observer is active, on a frame without a box the cache holds the last measured
+        // sight line carried to that frame's stamp: carry it on to now for the command (the
+        // guidance's own az_guid keeps the one-frame lag it always had)
+        double gcmd_az = az_guid, gcmd_el = el_guid;
+        if (!lout.valid && !cache.has_bbox && cache.valid) {
+            const double delay = clamp(now.seconds() - cache.source_time, 0.0, 0.25);
+            gcmd_az = wrapAngle(cache.los_az_world + cache.los_rate * delay);
+            gcmd_el = cache.los_el + cache.los_el_rate * delay;
+        }
+        const GimbalCommandReference gref = gimbalCommandReference(
+            lout.valid, lout.lam_az, lout.lam_el, lout.x2_az_f, lout.x2_el_f,
+            gcmd_az, gcmd_el, cache.los_rate, cache.los_el_rate,
+            now.seconds(), gcmd_last_box_time_, gimbal_cmd_require_observer_);
+        // the capture hold latched, or the terminal dropout's own condition: no command
+        const bool gcmd_frozen = captured_ || (!cache.has_bbox && has_frozen_cmd_ && last_good_range_ < coast_range);
+        // the pose the error is computed from must be this node's recent one: the bridge stops
+        // publishing /fpv/gimbal when the flight controller's attitude goes stale
+        const bool gcmd_ok = gref.valid && have_gimbal_pose && !gcmd_frozen &&
+                             gimbalPoseFresh(now.seconds(), gimbal_pose_arrival);
+        GimbalCommandInputs gcmd_in;
+        if (gcmd_ok) {
+            gcmd_in.los = Eigen::Vector3d(std::cos(gref.el) * std::cos(gref.az),
+                                          std::cos(gref.el) * std::sin(gref.az), std::sin(gref.el));
+            gcmd_in.los_rate = losRateVector(gref.az, gref.el, gref.az_rate, gref.el_rate);
+            // the camera's optical axis and its image-left axis, the joint's (RDF camera: x right, z optical)
+            gcmd_in.c = R_c2n_gimbal.col(2);
+            gcmd_in.y_joint = -R_c2n_gimbal.col(0);
+            gcmd_in.omega_cmd = R_b2n * last_cmd_;
+        }
+        const GimbalCommandOutput gcmd = gimbalPitchRateCommand(gcmd_in, gimbal_cmd_params_);
+        quadrotor_msgs::msg::GimbalCommand gcmd_msg;
+        gcmd_msg.header.stamp = now;
+        gcmd_msg.header.frame_id = "camera_frame";
+        gcmd_msg.valid = gcmd_ok && gcmd.ok;
+        gcmd_msg.rate.y = gcmd_msg.valid ? gcmd.rate : 0.0;
+        gimbal_cmd_pub_->publish(gcmd_msg);
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS,
+            "gcmd valid=%d obs=%d elRefDeg=%.1f errDeg=%+.1f ffLos=%+.2f ffBody=%+.2f cmd=%+.2f",
+            (int)gcmd_msg.valid, (int)gref.from_observer, gref.el * 180.0 / M_PI, gcmd.err * 180.0 / M_PI,
+            gcmd.ff_los, gcmd.ff_body, gcmd_msg.rate.y);
+    }
 
     // Collision detection (gyro spike) — AirSim / real HW only.
     // The ROS2 Python sim (use_simulation_=true) has ground-truth range and judges the intercept
@@ -1638,7 +1797,6 @@ void InterceptorNode::control_timer_callback() {
     //      roll/pitch->0 with a tilt-compensated hover thrust; forward velocity coasts the UAV
     //      straight (level) toward the last bearing instead of curving off chasing a dead-reckon
     //      phantom. Never fall through to dead-reckon guidance at close range.
-    const double coast_range = 12.0;
     const double coast_max_dur = 1.5;
     const double dropout_age = now.seconds() - last_bbox_time_;
     const bool terminal_dropout = !cache.has_bbox && has_frozen_cmd_ &&
@@ -1767,6 +1925,7 @@ void InterceptorNode::control_timer_callback() {
             "Skipping non-finite control command");
         return;
     }
+
     // What the accelerometer said about the latch (the launch messages). With the detector off it
     // says so; otherwise the body-axis acceleration's range over the ticks the latch held, the last
     // reading, and the threshold: on a real launcher read the upper end of that range off a launch
@@ -1971,6 +2130,18 @@ void InterceptorNode::control_timer_callback() {
     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS,
         "att rpy=[%.3f %.3f %.3f] rate=[%.2f %.2f %.2f] cmd_rate=[%.2f %.2f %.2f]",
         roll, pitch, yaw, rate_roll, rate_pitch, rate_yaw, ctrl[1], ctrl[2], ctrl[3]);
+
+    // The camera-azimuth hold of the tick (controller.yaw_hold_rate_max): the camera azimuth
+    // swing the tilt channel's rotation gives, the camera's sensitivity to a rotation about the
+    // thrust axis, the hold's two parts and its zenith fade - on the ticks it acts on (the swing
+    // is nan when it cannot, with the budget at 0 always: nothing is logged then).
+    if (!std::isnan(controller_->last_debug_.yaw_hold_swing)) {
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS,
+            "hold swing=%.2f sens=%.2f twist=%.2f world=%.2f fade=%.2f lat=%.2f",
+            controller_->last_debug_.yaw_hold_swing, controller_->last_debug_.yaw_hold_sens,
+            controller_->last_debug_.yaw_hold_twist, controller_->last_debug_.yaw_hold_world,
+            controller_->last_debug_.yaw_hold_fade, controller_->last_debug_.lateral_rate);
+    }
 }
 
 void InterceptorNode::mission_launch_callback(const std_msgs::msg::Header::SharedPtr msg) {
@@ -2087,6 +2258,8 @@ void InterceptorNode::mission_launch_callback(const std_msgs::msg::Header::Share
         has_frozen_cmd_ = false;
         last_good_range_ = 1e9;
         last_bbox_time_ = 0.0;
+        gcmd_last_box_time_ = std::numeric_limits<double>::quiet_NaN();
+        gcmd_last_box_frame_ = -1.0;
         captured_ = false;
         min_range_seen_ = 1e9;
         min_vision_range_ = 1e9;
@@ -2260,6 +2433,7 @@ void InterceptorNode::gimbal_callback(const sensor_msgs::msg::Imu::SharedPtr msg
         }
         latest_gimbal_q_ = q_rdf.normalized();
         gimbal_received_ = true;
+        gimbal_pose_arrival_ = this->get_clock()->now().seconds();   // the MISSION gimbal command's pose-age gate
     }
 }
 
