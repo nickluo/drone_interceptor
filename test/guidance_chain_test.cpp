@@ -46,6 +46,16 @@
 // reason. Both recordings (2026-12-28 and 2026-12-29) ran it on commit 2f012bd without
 // -DLESO_ONLY_API:
 //   g++ -std=gnu++17 -O3 -DNDEBUG -I/usr/include/eigen3 -DGUIDANCE_CHAIN_HEAD_GOLDEN test/guidance_chain_test.cpp -o /tmp/guidance_chain_head && /tmp/guidance_chain_head --record > test/guidance_chain_golden.h
+//
+// Additive (2026-12-29) for the closed-loop bench of the camera-azimuth hold
+// (test/attitude_decoupling_bench.cpp, which includes this file so that it runs on this very
+// restatement - a copy would drift): Scenario fields whose defaults are today's engagement - the
+// three hold settings, v_des, the target's orbit phase at the trigger, the camera joint's clamp
+// and lag, the gimbal stream's rate, the tracker's box lag and loss rule, the camera's pixel size
+// and field of view, a lateral serpentine of the target - and Engagement's metrics, filled in
+// run() from quantities the run already has (the truth's camera and thrust-vector pointing, the
+// body-z rail, the pre-strike miss). None of it reaches the hashed rows: the five engagements
+// below stay bit for bit.
 #include "../src/advanced_hybrid_controller.h"
 #include "../src/leso_guidance.h"
 #include "../src/camera_pose_history.h"
@@ -121,13 +131,14 @@ namespace
     constexpr int kTicks = 700;             // 7 s per engagement
     constexpr double kRate = 100.0;
     constexpr double kG = 9.80665;          // physics.g
-    constexpr double kImgW = 1920.0;        // camera.width_px
-    constexpr double kImgH = 1200.0;        // camera.height_px
-    const double kFocal = (kImgW / 2.0) / std::tan(71.51 * kDeg / 2.0);   // camera.fov_deg: fx = fy
-    const double kFovHalfV = (kImgH / 2.0) / kFocal;
-    const double kFovHalfH = (kImgW / 2.0) / kFocal;
     constexpr double kDrag = 0.028;         // the plant's drag along its up axis: the profile's coefficient
+    constexpr double kMaxYawRate = 0.15;    // controller.max_yaw_rate: the heading error law's body-z rail
     constexpr int kValues = 56;
+    // the bench's per-tick values (test/attitude_decoupling_golden.h), hashed with the rows: the hold's
+    // swing, world and twist rates, fade, the lateral cap in force, the twist sensitivity (all NaN
+    // without a compute_control on the tick), the truth's camera azimuth error (deg), its rate (rad/s)
+    // and the bank (deg)
+    constexpr int kDiagValues = 9;
 #ifndef GUIDANCE_CHAIN_HEAD_GOLDEN
     static_assert(guidance_chain_golden::kGoldenValues == kValues, "the row layout changed: re-record deliberately");
 #endif
@@ -175,6 +186,24 @@ namespace
         bool sft = false, dff = false, apn = false, yaw_ff = false, zen2 = false;
         double dropout0 = -1.0;             // no box on the frames exposed in [dropout0, dropout1)
         double dropout1 = -1.0;
+        // ---- additive (2026-12-29), for the bench: every default is the engagement as it was ----
+        double yaw_hold_rate_max = 0.0;     // controller.yaw_hold_rate_max (rad/s; 0: the law as before)
+        double yaw_hold_twist_frac = 0.0;   // controller.yaw_hold_twist_frac
+        double lateral_rate_max = 0.0;      // controller.lateral_rate_max (rad/s)
+        double v_des = 30.0;                // controller.v_des (the constructor's third argument)
+        double phase0_deg = 0.0;            // the target's orbit phase at the trigger (0: the golden's)
+        double joint_min_deg = -10.0;       // the camera joint's clamp (the vehicle's MISSION window is 45..110)
+        double joint_max_deg = 100.0;
+        double gimbal_tau_s = 0.02;         // the camera joint's first-order lag
+        int gimbal_stream_ticks = 1;        // the camera pose reaches the node every n ticks (2-3: a 42-50 Hz stream)
+        double tracker_lag_s = 0.0;         // the tracker's box lags the true pixel by this (s; 0: the box is the pixel)
+        int tracker_loss_frames = 0;        // it reports no box for 3 frames once the true pixel lay more than one box
+        //                                      size from its box on this many exposed frames in a row (0: never lost)
+        int img_w = 1920, img_h = 1200;     // camera.width_px, camera.height_px
+        double fov_deg = 71.51;             // camera.fov_deg
+        double snake_amplitude_m = 0.0;     // a lateral serpentine of the target: amplitude x sin(omega x t + phase) ...
+        double snake_omega = 0.0;           // ... along the horizontal unit vector normal to its orbit's velocity
+        double snake_phase0_deg = 0.0;      // ... with this phase at the trigger
     };
 
     std::vector<Scenario> scenarios()
@@ -236,6 +265,28 @@ namespace
     // ---- what the node is configured with: the profile of commit 2f012bd -------------------------
     // (config/relative_imm_ukf_params.yaml as that file was named at 2f012bd - interceptor_params.yaml
     // since 2026-12-28: the real machine's and the AirSim simulator's) and the scenario's own settings.
+
+    // The camera's optics from the scenario (camera.width_px, camera.height_px, camera.fov_deg) - the
+    // node's arithmetic: fx = fy from the horizontal field of view, the half field of view in each
+    // direction, the principal point. With the defaults these are the 1920 x 1200, 71.51 deg camera.
+    struct Optics
+    {
+        double img_w, img_h, focal, fov_half_v, fov_half_h, cx, cy;
+    };
+
+    Optics optics(const Scenario& s)
+    {
+        Optics o;
+        o.img_w = static_cast<double>(s.img_w);
+        o.img_h = static_cast<double>(s.img_h);
+        o.focal = (o.img_w / 2.0) / std::tan(s.fov_deg * kDeg / 2.0);
+        o.fov_half_v = (o.img_h / 2.0) / o.focal;
+        o.fov_half_h = (o.img_w / 2.0) / o.focal;
+        o.cx = o.img_w / 2.0;
+        o.cy = o.img_h / 2.0;
+        return o;
+    }
+
     leso::LesoParams profile_leso(const Scenario& s)
     {
         leso::LesoParams p;
@@ -263,13 +314,14 @@ namespace
 
     AdvancedHybridController profile_controller(const Scenario& s)
     {
+        const Optics o = optics(s);
 #ifdef LESO_ONLY_API
         // (controller.N, controller.terminal_brake_range and the two lateral-decay keys are gone:
         // the bearing-rate law only runs with no range in hand, where none of them reached a command)
-        AdvancedHybridController c(5.0, 5.0, 30.0, 65.0, kFovHalfV, kFovHalfH, 0.65, 12.0, true,
+        AdvancedHybridController c(5.0, 5.0, s.v_des, 65.0, o.fov_half_v, o.fov_half_h, 0.65, 12.0, true,
                                    kPi / 2.0, 3.0, 12.0, 2.0, 0.15, 68.0, 30.0);
 #else
-        AdvancedHybridController c(3.5, 5.0, 5.0, 30.0, 65.0, kFovHalfV, kFovHalfH, 0.65, 12.0, true,
+        AdvancedHybridController c(3.5, 5.0, 5.0, s.v_des, 65.0, o.fov_half_v, o.fov_half_h, 0.65, 12.0, true,
                                    kPi / 2.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
         c.set_lateral_decay_floor(0.4);
         c.set_lat_decay_start(25.0);
@@ -315,19 +367,28 @@ namespace
         c.set_axial_along_los(true);
         c.set_axial_speed_floor_frac(0.9);
         c.set_axis_drag_coeff(kDrag);
-        c.set_max_yaw_rate(0.15);
+        c.set_max_yaw_rate(kMaxYawRate);
+        // the camera-azimuth hold's three settings (2026-12-29): only when the scenario asks - a 0 is
+        // the controller's own default and must not call them (the five golden engagements never do)
+        if (s.yaw_hold_rate_max > 0.0)
+            c.set_yaw_hold_rate_max(s.yaw_hold_rate_max);
+        if (s.yaw_hold_twist_frac > 0.0)
+            c.set_yaw_hold_twist_frac(s.yaw_hold_twist_frac);
+        if (s.lateral_rate_max > 0.0)
+            c.set_lateral_rate_max(s.lateral_rate_max);
         return c;
     }
 
     // ---- the two sources' interfaces, one form ---------------------------------------------------
     // The sight line of a principal-point-relative pixel: the estimator's static helper while the
     // estimator exists, the guidance header's after it is gone (the same three lines).
-    Eigen::Vector3d losNav(double u, double v, const Eigen::Matrix3d& R_b2n, const Eigen::Matrix3d& R_b2c)
+    Eigen::Vector3d losNav(double u, double v, const Eigen::Matrix3d& R_b2n, const Eigen::Matrix3d& R_b2c,
+                           double focal)
     {
 #ifdef LESO_ONLY_API
-        return pixelToLosNav(u, v, kFocal, kFocal, R_b2n, R_b2c);
+        return pixelToLosNav(u, v, focal, focal, R_b2n, R_b2c);
 #else
-        return RelativeIMMUKFEstimator::pixel_to_los_nav(u, v, kFocal, kFocal, R_b2n, R_b2c);
+        return RelativeIMMUKFEstimator::pixel_to_los_nav(u, v, focal, focal, R_b2n, R_b2c);
 #endif
     }
 
@@ -363,8 +424,9 @@ namespace
         AdvancedHybridController c;
         leso::LesoParams lp;
         leso::LesoStack stack;
-        const double cx = kImgW / 2.0, cy = kImgH / 2.0;
-        const double v_des = 30.0;
+        const Optics opt;
+        const double cx, cy;
+        const double v_des;
         const double yaw_ff_gain, yaw_ff_tau = 0.05, yaw_ff_max = 0.5, el_term_max = 3.0;
         const bool vertical_pn, el_along_los;      // leso.vertical_pn, leso.el_along_los
         const double aim_drop;                     // leso.aim_drop_m
@@ -408,9 +470,46 @@ namespace
         // what the run saw (sanity checks of the recording)
         int published = 0, boxes = 0;
         double min_range = 1e9;
+        // ---- the tracker (additive): the box it holds, its lag and its loss rule ----
+        Eigen::Vector2d tracker_uv = Eigen::Vector2d::Zero();   // the box centre the tracker holds (px)
+        bool tracker_has = false, tracker_reanchor = false;
+        int tracker_off_count = 0;          // exposed frames in a row on which the true pixel lay outside the box
+        int tracker_lost_frames = 0;        // exposed frames left to report without a box
+        int tracker_lost = 0, tracker_reanchors = 0;
+        // ---- the hold's diagnostics of the last control tick (NaN: no compute_control on that tick) ----
+        double hold_dbg[6] = {kNaN, kNaN, kNaN, kNaN, kNaN, kNaN};    // swing, world, twist, fade, lateral_rate, sens
+        double last_az_bore = kNaN;      // the node's boresight azimuth on the last control tick
+        double last_az_err_deg = kNaN;   // the truth's camera azimuth error on the last tick (metric_tick) ...
+        double last_cam_az_rate = kNaN;  // ... its rate and the bank: the three truth values the diag keeps
+        double last_bank_deg = kNaN;
+        // ---- the metrics (additive; filled by metric_tick(), not part of the hashed rows) ----
+        static constexpr double kMetricRangeM = 12.0;   // the mid-course window: the true range above this
+        static constexpr double kHitRadiusM = 1.0;       // the mission's criterion (scored <= 1.0 m)
+        static constexpr double kBankSideDeg = 5.0;      // a bank reversal: from one side of this to the other
+        struct Metrics
+        {
+            // samples over the mission ticks with the true range above kMetricRangeM
+            std::vector<double> az_err_deg, el_err_deg, boresight_err_deg, cam_az_rate, b3_az_rate, b3_az_err_deg,
+                bank_deg, img_rate_px, wz_abs, swing_abs, sens_abs, eps_deg;
+            int window_ticks = 0, cmd_ticks = 0, wz_at_rail = 0, hold_ticks = 0, fade0_ticks = 0;
+            int lost_frames = 0, reanchors = 0;
+            double leso_active_t = -1.0;  // mission time at which the observer's output became valid
+            double min_range = 1e9;       // m, the truth's closest approach of the whole run
+            int min_range_tick = -1;
+            double miss = kNaN;           // m, the pass without the capture: the relative position and velocity
+            int capture_tick = -1;        // of the last guided tick carried straight on to the closest approach
+            std::vector<double> reversal_s;   // s, each bank reversal (side to side)
+        };
+        Metrics m;
+        double prev_cam_az = kNaN, prev_b3_az = kNaN;
+        int bank_side = 0;                // the bank's side last reached (+-1; 0 inside the hysteresis)
+        double bank_leave_t = kNaN;       // mission time at which the bank left that side
+        std::vector<Eigen::Vector3d> rel_hist, vrel_hist;   // per tick, the truth's relative position and velocity
+        std::vector<double> diag;         // per tick, the bench's values the law-on golden hashes (kDiagValues)
 
         explicit Engagement(const Scenario& scenario)
             : s(scenario), c(profile_controller(scenario)), lp(profile_leso(scenario)), stack(lp),
+              opt(optics(scenario)), cx(scenario.img_w / 2.0), cy(scenario.img_h / 2.0), v_des(scenario.v_des),
               yaw_ff_gain(s.yaw_ff ? 1.0 : 0.0), vertical_pn(s.vertical_pn), el_along_los(s.el_along_los),
               aim_drop(s.aim_drop)
         {
@@ -454,10 +553,37 @@ namespace
             return R;
         }
 
+        double orbit_phase(double t_mission) const
+        {
+            return s.phase0_deg * kDeg + ((s.orbit_r > 0.0) ? s.target_speed / s.orbit_r * t_mission : 0.0);
+        }
+
+        double orbit_rate() const { return (s.orbit_r > 0.0) ? s.target_speed / s.orbit_r : 0.0; }
+
+        // The target's position: the orbit (its phase at the trigger phase0_deg), plus the lateral
+        // serpentine - amplitude x sin(omega x t_mission) along the orbit's horizontal normal, the unit
+        // vector perpendicular to its velocity. The orbit keeps target_speed along its track and the
+        // serpentine adds its own velocity across (target_velocity(): the exact derivative), so the
+        // total speed is sqrt(target_speed^2 + (amplitude x omega x cos(omega t))^2): the lateral
+        // acceleration is amplitude x omega^2. (A target that weaves at a constant total speed has no
+        // closed form; this is the simplest faithful one.)
         Eigen::Vector3d target(double t_mission) const
         {
-            const double phase = (s.orbit_r > 0.0) ? s.target_speed / s.orbit_r * t_mission : 0.0;
-            return s.centre + Eigen::Vector3d(s.orbit_r * std::cos(phase), s.orbit_r * std::sin(phase), 0.0);
+            const double phase = orbit_phase(t_mission);
+            const Eigen::Vector3d normal(std::cos(phase), std::sin(phase), 0.0);
+            return s.centre + s.orbit_r * normal +
+                   (s.snake_amplitude_m * std::sin(s.snake_omega * t_mission + s.snake_phase0_deg * kDeg)) * normal;
+        }
+
+        Eigen::Vector3d target_velocity(double t_mission) const
+        {
+            const double phase = orbit_phase(t_mission);
+            const Eigen::Vector3d tangent(-std::sin(phase), std::cos(phase), 0.0);
+            const Eigen::Vector3d normal(std::cos(phase), std::sin(phase), 0.0);
+            const double arg = s.snake_omega * t_mission + s.snake_phase0_deg * kDeg;
+            const double snake = s.snake_amplitude_m * std::sin(arg);
+            const double snake_dot = s.snake_amplitude_m * s.snake_omega * std::cos(arg);
+            return (s.target_speed + orbit_rate() * snake) * tangent + snake_dot * normal;
         }
 
         // The camera's orientation now, as the bridge publishes it: q_C_W in the FLU camera frame
@@ -583,7 +709,7 @@ namespace
                 los_el = raw_el + los_el_rate_ema * age;
             }
             if (bbox_ok) {
-                const Eigen::Vector3d los_nav = losNav(u - cx, v - cy, R, R_b2c);
+                const Eigen::Vector3d los_nav = losNav(u - cx, v - cy, R, R_b2c, opt.focal);
                 los_az_world = std::atan2(los_nav(1), los_nav(0));
                 los_el = std::asin(clamp(los_nav(2), -1.0, 1.0));
                 // the observer's measurement: the measured sight line, aimed leso.aim_drop_m below the
@@ -600,7 +726,7 @@ namespace
 #ifdef LESO_ONLY_API
                 stack.visionUpdate(lam_az_feed, lam_el_feed, sx, t_exp, t_state, sy, reinit_pending);
 #else
-                stack.visionUpdate(lam_az_feed, lam_el_feed, sx, kFocal, t_exp, t_state, sy, reinit_pending);
+                stack.visionUpdate(lam_az_feed, lam_el_feed, sx, opt.focal, t_exp, t_state, sy, reinit_pending);
 #endif
                 reinit_pending = false;
                 raw_az = los_az_world;
@@ -650,6 +776,8 @@ namespace
         {
             for (int i = 1; i < kValues; ++i)
                 row[i] = kNaN;
+            for (int i = 0; i < 6; ++i)
+                hold_dbg[i] = kNaN;
             row[0] = 0.0;
             const double t_imu = (last_imu_t > 0.0) ? last_imu_t : now;
             row[54] = (target(t_imu - kT0) - p).norm();
@@ -683,8 +811,11 @@ namespace
             // the node's capture latch (its first trigger: the range inside controller.capture_range,
             // 0.5 m in the profile, after the terminal phase began). From there the node flies its
             // brake-to-hold and never calls the controller again; the plant is left hovering.
-            if (range_guid < 0.5)
+            if (range_guid < 0.5) {
+                if (!captured)
+                    m.capture_tick = static_cast<int>(std::lround((now - kT0) / kDt));   // the bench's
                 captured = true;
+            }
             if (captured) {
                 row[0] = 2.0;
                 w_cmd.setZero();
@@ -775,6 +906,19 @@ namespace
             cmd.f_axis = f_axis_now;
             cmd.bbox_size = cache.bbox_size;
             const std::vector<double> ctrl = compute(c, cmd);
+            {
+                // the hold's diagnostics of this compute (the bench's; not a hashed value)
+                const AdvancedHybridController::LastDebug& d = c.last_debug_;
+                hold_dbg[0] = d.yaw_hold_swing;
+                hold_dbg[1] = d.yaw_hold_world;
+                hold_dbg[2] = d.yaw_hold_twist;
+                hold_dbg[3] = d.yaw_hold_fade;
+                hold_dbg[4] = d.lateral_rate;
+                hold_dbg[5] = d.yaw_hold_sens;
+                last_az_bore = az_bore;
+                if (dbg.valid && m.leso_active_t < 0.0)
+                    m.leso_active_t = t_rel;
+            }
             if (ctrl.size() != 4 || !std::isfinite(ctrl[0]) || !std::isfinite(ctrl[1]) ||
                 !std::isfinite(ctrl[2]) || !std::isfinite(ctrl[3]))
                 return;   // the node publishes nothing on a non-finite command
@@ -867,23 +1011,32 @@ namespace
                 p += v * kDt;
                 f_axis_next = a_axis;
             }
-            // the camera joint follows the target's elevation in the body's pitch plane
+            // the camera joint follows the target's elevation in the body's pitch plane (first-order,
+            // gimbal_tau_s), within its clamp (the scenario's; -10..100 deg as before)
             const Eigen::Vector3d d = target(t_rel + kDt) - p;
             const double theta_des = std::atan2(d.dot(R_plant.col(2)), d.dot(R_plant.col(0)));
-            joint += wrapAngle(theta_des - joint) * (kDt / 0.02);
-            joint = clamp(joint, -10.0 * kDeg, 100.0 * kDeg);
+            if (s.gimbal_tau_s > 1e-6)
+                joint += wrapAngle(theta_des - joint) * (kDt / s.gimbal_tau_s);
+            else
+                joint = theta_des;
+            joint = clamp(joint, s.joint_min_deg * kDeg, s.joint_max_deg * kDeg);
         }
 
         // The tracker's frame exposed at tick ke (the plant's state at that tick's start): the
         // target's box in the image of the camera's pose then, or no box when the target is out of
-        // the image or the tracker is down.
+        // the image or the tracker is down. Additive: with tracker_lag_s the box the tracker holds
+        // is a first-order lag towards the true pixel, one step per exposed frame; with
+        // tracker_loss_frames the tracker reports no box for 3 exposed frames once the true pixel
+        // lay more than one box size from its box on that many exposed frames in a row, then
+        // re-anchors on the true pixel and the next delivered box carries the re-anchored flag (as
+        // the dropout engagement's does). Both 0: the box is the true pixel plus noise, as before.
         struct Frame
         {
             bool has_bbox = false, reanchored = false;
             double u = 0.0, v = 0.0, sx = 0.0, sy = 0.0;
         };
 
-        Frame frame(int ke, int f, bool after_dropout) const
+        Frame frame(int ke, int f, bool after_dropout)
         {
             Frame fr;
             const double t_mission = ke * kDt;
@@ -893,20 +1046,167 @@ namespace
             fr.reanchored = f == 150 || (after_dropout && !dropout);
             if (dropout || ray.z() <= 0.5)
                 return fr;
-            const double u_rel = kFocal * ray.x() / ray.z();
-            const double v_rel = kFocal * ray.y() / ray.z();
-            if (std::abs(u_rel) > kImgW / 2.0 - 8.0 || std::abs(v_rel) > kImgH / 2.0 - 8.0)
+            const double u_rel = opt.focal * ray.x() / ray.z();
+            const double v_rel = opt.focal * ray.y() / ray.z();
+            if (std::abs(u_rel) > opt.img_w / 2.0 - 8.0 || std::abs(v_rel) > opt.img_h / 2.0 - 8.0)
                 return fr;
-            const double size = kFocal * s.target_width / ray.z();
-            fr.has_bbox = true;
-            fr.u = u_rel + cx + 0.8 * std::sin(2.1 * f) + 0.5 * std::sin(0.7 * f);
-            fr.v = v_rel + cy + 0.6 * std::cos(1.3 * f) + 0.4 * std::sin(0.29 * f);
+            const double size = opt.focal * s.target_width / ray.z();
             fr.sx = size * (1.0 + 0.012 * std::sin(1.7 * f) + 0.006 * std::sin(0.37 * f));
             fr.sy = 0.93 * size * (1.0 + 0.010 * std::cos(1.1 * f));
+            const Eigen::Vector2d true_uv(u_rel + cx, v_rel + cy);
+            // the loss rule: on the box the tracker holds (before this frame's step; not on the frame
+            // that re-anchors - its box is the true pixel)
+            if (s.tracker_loss_frames > 0 && !tracker_reanchor) {
+                if (tracker_lost_frames > 0) {
+                    --tracker_lost_frames;
+                    ++tracker_lost;
+                    ++m.lost_frames;
+                    return fr;   // no box while it is lost
+                }
+                const bool off = tracker_has && (true_uv - tracker_uv).norm() > std::max(fr.sx, fr.sy);
+                tracker_off_count = off ? tracker_off_count + 1 : 0;
+                if (tracker_off_count >= s.tracker_loss_frames) {
+                    tracker_off_count = 0;
+                    tracker_lost_frames = 3;
+                    tracker_reanchor = true;
+                    --tracker_lost_frames;
+                    ++tracker_lost;
+                    ++m.lost_frames;
+                    return fr;
+                }
+            }
+            // the box the tracker holds after this frame's step
+            if (tracker_reanchor) {
+                tracker_uv = true_uv;            // the re-anchor: on the true pixel, flagged
+                tracker_reanchor = false;
+                fr.reanchored = true;
+                ++tracker_reanchors;
+                ++m.reanchors;
+            } else if (s.tracker_lag_s > 0.0 && tracker_has) {
+                const double alpha = clamp(kFrameTicks * kDt / s.tracker_lag_s, 0.0, 1.0);
+                tracker_uv += (true_uv - tracker_uv) * alpha;
+            } else {
+                tracker_uv = true_uv;
+            }
+            tracker_has = true;
+            fr.has_bbox = true;
+            fr.u = tracker_uv.x() + 0.8 * std::sin(2.1 * f) + 0.5 * std::sin(0.7 * f);
+            fr.v = tracker_uv.y() + 0.6 * std::cos(1.3 * f) + 0.4 * std::sin(0.29 * f);
             return fr;
         }
 
         bool plant_finite() const { return p.allFinite() && v.allFinite() && w.allFinite() && R_plant.allFinite(); }
+
+        // ---- the metrics (additive; the bench's) ------------------------------------------------------
+        // One tick, after the control tick: the truth's camera and thrust vector against the sight line
+        // and the node's commands. The samples are over the mission - every tick before the capture
+        // latch - and, as the AirSim reports' "stage == mission && dist > 12", over the true range
+        // above kMetricRangeM; the camera error is the truth's camera axis against the true sight line
+        // (camera_target_error_degrees of the mission script), the camera azimuth rate a finite
+        // difference at the tick rate. The thrust vector's azimuth error is the commanded thrust
+        // direction's (the reference tilt_fwd / tilt_left about the node's boresight azimuth) over the
+        // truth's, where the thrust axis is more than 5 deg off vertical.
+        void metric_tick(int k, const double* row)
+        {
+            const double t_mission = k * kDt;
+            const Eigen::Vector3d rel = target(t_mission) - p;
+            const Eigen::Vector3d vrel = target_velocity(t_mission) - v;
+            rel_hist.push_back(rel);
+            vrel_hist.push_back(vrel);
+            const double range = rel.norm();
+            if (range < m.min_range) {
+                m.min_range = range;
+                m.min_range_tick = k;
+            }
+            const Eigen::Vector3d c = camera_pose().normalized().toRotationMatrix().col(2);   // RDF: +z forward
+            const Eigen::Vector3d los = rel / std::max(range, 1e-9);
+            const double az_c = std::atan2(c.y(), c.x());
+            const double az_err = std::abs(wrapAngle(std::atan2(los.y(), los.x()) - az_c));
+            const double el_err = std::asin(clamp(los.z(), -1.0, 1.0)) - std::asin(clamp(c.z(), -1.0, 1.0));
+            const double total = std::acos(clamp(c.dot(los), -1.0, 1.0));
+            last_az_err_deg = az_err / kDeg;
+            const double cam_az_rate = std::isfinite(prev_cam_az) ? wrapAngle(az_c - prev_cam_az) / kDt : kNaN;
+            last_cam_az_rate = cam_az_rate;
+            prev_cam_az = az_c;
+            const Eigen::Vector3d b3 = R_plant.col(2);
+            double b3_az_rate = kNaN, b3_az_err = kNaN;
+            if (std::acos(clamp(b3.z(), -1.0, 1.0)) > 5.0 * kDeg) {
+                const double az_b3 = std::atan2(b3.y(), b3.x());
+                if (std::isfinite(prev_b3_az))
+                    b3_az_rate = wrapAngle(az_b3 - prev_b3_az) / kDt;
+                prev_b3_az = az_b3;
+                if (row[0] == 1.0 && std::isfinite(last_az_bore) && std::abs(row[7]) + std::abs(row[10]) > 1e-9)
+                    b3_az_err = wrapAngle(last_az_bore + std::atan2(row[10], row[7]) - az_b3);
+            } else {
+                prev_b3_az = kNaN;
+            }
+            // the bank's reversals: the time from leaving one side of +-kBankSideDeg to reaching the other
+            const double bank = std::asin(clamp(R_plant(2, 1), -1.0, 1.0));
+            last_bank_deg = bank / kDeg;
+            if (std::abs(bank) >= kBankSideDeg * kDeg) {
+                const int side = (bank > 0.0) ? 1 : -1;
+                if (side != bank_side) {
+                    if (bank_side == -side && std::isfinite(bank_leave_t))
+                        m.reversal_s.push_back(t_mission - bank_leave_t);
+                    bank_side = side;
+                }
+                bank_leave_t = kNaN;
+            } else if (bank_side != 0 && !std::isfinite(bank_leave_t)) {
+                bank_leave_t = t_mission;   // it left its side into the band
+            }
+            if (captured || range <= kMetricRangeM)
+                return;
+            ++m.window_ticks;
+            m.az_err_deg.push_back(az_err / kDeg);
+            m.el_err_deg.push_back(el_err / kDeg);
+            m.boresight_err_deg.push_back(total / kDeg);
+            m.bank_deg.push_back(std::abs(bank) / kDeg);
+            if (std::isfinite(cam_az_rate)) {
+                m.cam_az_rate.push_back(cam_az_rate);
+                m.img_rate_px.push_back(opt.focal * cam_az_rate);
+            }
+            if (std::isfinite(b3_az_rate))
+                m.b3_az_rate.push_back(b3_az_rate);
+            if (std::isfinite(b3_az_err))
+                m.b3_az_err_deg.push_back(std::abs(b3_az_err) / kDeg);
+            // the camera azimuth's sensitivity to a rotation about the thrust axis (the twist allocation's g),
+            // from the truth, and the camera's angle off the thrust axis it comes from
+            const double c_hor2 = c.head<2>().squaredNorm();
+            if (c_hor2 > 0.1)
+                m.sens_abs.push_back(std::abs(cameraAzimuthRate(b3, c, R_plant.col(1), c_hor2, 3.0)));
+            m.eps_deg.push_back(std::acos(clamp(c.dot(b3), -1.0, 1.0)) / kDeg);
+            if (row[0] == 1.0) {
+                ++m.cmd_ticks;
+                const double wz = std::abs(row[4]);
+                m.wz_abs.push_back(wz);
+                // at its rail: the error law's max_yaw_rate, widened by the hold's budget where the hold acted
+                const bool hold_acted = std::isfinite(hold_dbg[0]);
+                const double rail = hold_acted ? std::min(3.0, kMaxYawRate + s.yaw_hold_rate_max) : kMaxYawRate;
+                if (wz >= rail - 1e-3)
+                    ++m.wz_at_rail;
+                if (hold_acted) {
+                    ++m.hold_ticks;
+                    m.swing_abs.push_back(std::abs(hold_dbg[0]));
+                    if (hold_dbg[3] == 0.0)
+                        ++m.fade0_ticks;
+                }
+            }
+        }
+
+        // The end of the run: the pass without the capture - the relative position and velocity of the
+        // last guided tick before the capture latch (of the closest approach's tick when there was no
+        // capture) carried straight on to their closest approach, as tools/airsim_diag/summarize.py's
+        // contact_geometry does with the last sample before the strike.
+        void metric_finish()
+        {
+            const int pre = (m.capture_tick >= 0) ? m.capture_tick - 1 : m.min_range_tick;
+            if (pre >= 0 && pre < static_cast<int>(rel_hist.size())) {
+                const Eigen::Vector3d r = rel_hist[pre], v_rel = vrel_hist[pre];
+                const double vv = v_rel.dot(v_rel);
+                const double tau = (vv > 1e-6) ? std::max(-(r.dot(v_rel)) / vv, 0.0) : 0.0;
+                m.miss = (r + v_rel * tau).norm();
+            }
+        }
 
         // One engagement: mission trigger, then IMU, the frames that land, the control tick and the
         // plant, tick by tick. Every tick's row.
@@ -916,16 +1216,21 @@ namespace
             mission_launch(t0);
             std::vector<double> values;
             values.reserve(kTicks * kValues);
+            diag.reserve(kTicks * kDiagValues);
+            rel_hist.reserve(kTicks);
+            vrel_hist.reserve(kTicks);
             std::vector<Frame> frames(kTicks);               // the frame exposed at each tick (most: none)
             bool after_dropout = false;
             double row[kValues];
             for (int k = 0; k < kTicks; ++k) {
                 const double t = t0 + k * kDt;
-                // gimbal_callback: the camera's orientation now
+                // gimbal_callback: the camera's orientation now (every gimbal_stream_ticks - the stream's rate)
                 const Eigen::Quaterniond q = camera_pose();
-                gimbal_history.add(t, q);
-                latest_q = q;
-                gimbal_received = true;
+                if (k % std::max(1, s.gimbal_stream_ticks) == 0) {
+                    gimbal_history.add(t, q);
+                    latest_q = q;
+                    gimbal_received = true;
+                }
                 min_range = std::min(min_range, (target(k * kDt) - p).norm());
                 // the frame exposed now (the tracker runs at 33 Hz)
                 if (k % kFrameTicks == 0) {
@@ -949,8 +1254,16 @@ namespace
                 control(t, row);
                 for (int i = 0; i < kValues; ++i)
                     values.push_back(row[i]);
+                // the metrics and the bench's per-tick values (additive; nothing of the rows)
+                metric_tick(k, row);
+                for (int i = 0; i < 6; ++i)
+                    diag.push_back(hold_dbg[i]);
+                diag.push_back(last_az_err_deg);
+                diag.push_back(last_cam_az_rate);
+                diag.push_back(last_bank_deg);
                 plant(k);
             }
+            metric_finish();
             return values;
         }
     };

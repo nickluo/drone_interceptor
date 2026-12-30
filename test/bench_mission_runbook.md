@@ -57,7 +57,7 @@ ros2 launch drone_interceptor launch_interceptor.py
 ```
 
 默认 `use_simulation:=False` + 打包的 `interceptor_params.yaml`(yaml 键 `interceptor_node:`)——2026-12-07 起是**真机剖面**:
-相机 1920×1200/71.51°(主点 960/600,fx≈1333),`use_gimbal=true`,`v_des` 30,`controller.axis_drag_coeff` 0.028,
+相机 1920×1200/71.51°(主点 960/600,fx≈1333),`gimbal.use_gimbal=true`,`v_des` 30,`controller.axis_drag_coeff` 0.028,
 `imu_bias` 为标定值。节点只有 leso 这一个导引,没有后端选择;`w_guess`/`freeze_width` 等第二后端与旧滤波的参数已于 2026-12-28 删除。地面发射 boost 只有一种(2026-12-04 起):**保持发射姿态**——助推期间姿态保持、推力恒为
 `launch.thrust_g`(主 yaml 4.0 g)沿机体轴,直到加速度计显示载具已脱扣(轴向加速度超过
 `launch.release_accel` 并持续 `release_debounce`)。台架上载具不动,判据不会触发,所以助推持续到

@@ -48,6 +48,12 @@ RADAR_SUBSCRIPTIONS = {"radar_target": "nav_msgs/msg/Odometry", "radar_own": "na
 # The observer's diagnostics stream (leso.debug_topic; empty = off).
 DEBUG_TOPICS = {"leso_debug": "/fpv/leso/debug"}
 DEBUG_PUBLICATIONS = {"leso_debug": "std_msgs/msg/Float64MultiArray"}
+# The MISSION gimbal command (gimbal.command_enable; apm_bridge executes it): published only while
+# the switch is on - the declared default has no such endpoint
+# (test_defaults_preserve_existing_endpoint_names); the packaged profile has it on since 2026-12-30.
+GIMBAL_COMMAND_TOPICS = {"gimbal_command": "/fpv/gimbal_command"}
+GIMBAL_COMMAND_PUBLICATIONS = {"gimbal_command": "quadrotor_msgs/msg/GimbalCommand"}
+GIMBAL_COMMAND_ON = {"gimbal": {"command_enable": True}}
 # The node refuses to start without valid camera intrinsics (fov_deg or K matrix); topic-wiring
 # runs that don't exercise vision still need a minimal valid camera block.
 MINIMAL_CAMERA = {"camera": {"fov_deg": 60.0}}
@@ -139,8 +145,27 @@ class InterceptorTopicsTest(unittest.TestCase):
     def test_packaged_yaml_controls_endpoint_names(self):
         config = self.share / "config" / "interceptor_params.yaml"
         parameters = yaml.safe_load(config.read_text())["interceptor_node"]["ros__parameters"]
+        publications = PUBLICATIONS
+        if parameters.get("gimbal", {}).get("command_enable"):
+            # the profile ships with the MISSION gimbal command on (since 2026-12-30): its topic is
+            # one of the profile's topics and its publisher is in the node's graph
+            self.assertIn("gimbal_command", parameters["topics"])
+            publications = {**PUBLICATIONS, **GIMBAL_COMMAND_PUBLICATIONS}
         with self.running_node(parameters=parameters):
-            self.assert_topics(parameters["topics"])
+            self.assert_topics(parameters["topics"], publications=publications)
+
+    def test_gimbal_command_switched_off_on_the_packaged_profile(self):
+        """gimbal.command_enable:=false on the packaged profile, which ships with it on: the
+        command's publisher is gone and nothing else changes (the graph of the profile before
+        2026-12-30)."""
+        config = self.share / "config" / "interceptor_params.yaml"
+        parameters = yaml.safe_load(config.read_text())["interceptor_node"]["ros__parameters"]
+        if not parameters.get("gimbal", {}).get("command_enable"):
+            self.skipTest("the packaged profile does not ship with the command on")
+        parameters["gimbal"] = {**parameters["gimbal"], "command_enable": False}
+        topics = {key: value for key, value in parameters["topics"].items() if key != "gimbal_command"}
+        with self.running_node(parameters=parameters):
+            self.assert_topics(topics)
 
     def test_custom_topic_parameters_bind_all_endpoints(self):
         topics = {key: f"/configured/{key}" for key in DEFAULT_TOPICS}
@@ -167,6 +192,32 @@ class InterceptorTopicsTest(unittest.TestCase):
         with self.running_node(parameters={"leso": {"debug_topic": DEBUG_TOPICS["leso_debug"]}, **MINIMAL_CAMERA}):
             self.assert_topics({**DEFAULT_TOPICS, **DEBUG_TOPICS},
                                publications={**PUBLICATIONS, **DEBUG_PUBLICATIONS})
+
+    def test_gimbal_command_enable_adds_the_command_publication_alone(self):
+        """gimbal.command_enable: the command's publisher, and nothing else new."""
+        with self.running_node(parameters={**GIMBAL_COMMAND_ON, **MINIMAL_CAMERA}):
+            self.assert_topics({**DEFAULT_TOPICS, **GIMBAL_COMMAND_TOPICS},
+                               publications={**PUBLICATIONS, **GIMBAL_COMMAND_PUBLICATIONS})
+
+    def test_gimbal_command_topic_follows_ros_rules(self):
+        """topics.gimbal_command: an absolute name as given; a relative one under the namespace,
+        and a remap of it wins - like every other endpoint of the node."""
+        publications = {**PUBLICATIONS, **GIMBAL_COMMAND_PUBLICATIONS}
+        with self.running_node(parameters={**GIMBAL_COMMAND_ON,
+                                           "topics": {"gimbal_command": "/configured/gimbal_command"},
+                                           **MINIMAL_CAMERA}):
+            self.assert_topics({**DEFAULT_TOPICS, "gimbal_command": "/configured/gimbal_command"},
+                               publications=publications)
+        topics = {key: f"configured/{key}" for key in DEFAULT_TOPICS}
+        topics["gimbal_command"] = "configured/gimbal_command"
+        expected = {key: f"/topic_test/{value}" for key, value in topics.items()}
+        expected["gimbal"] = "/remapped/gimbal"
+        expected["gimbal_command"] = "/remapped/gimbal_command"
+        with self.running_node(
+                extra=("-r", "__ns:=/topic_test", "-r", "configured/gimbal:=/remapped/gimbal",
+                       "-r", "configured/gimbal_command:=/remapped/gimbal_command"),
+                parameters={**GIMBAL_COMMAND_ON, "topics": topics, **MINIMAL_CAMERA}):
+            self.assert_topics(expected, "/topic_test", publications=publications)
 
 
 if __name__ == "__main__":

@@ -183,6 +183,41 @@ if(BUILD_TESTING)
     add_executable(guidance_chain_test test/guidance_chain_test.cpp)
     target_link_libraries(guidance_chain_test m)
     add_test(NAME guidance_chain_test COMMAND guidance_chain_test)
+
+    # The camera-azimuth hold from the observer's activation on (controller.yaw_hold_rate_max /
+    # yaw_hold_twist_frac / lateral_rate_max) and cameraAzimuthRate, the arithmetic it shares with
+    # the launch quarantine's roll compensation.
+    add_executable(controller_camera_hold_test test/controller_camera_hold_test.cpp)
+    target_link_libraries(controller_camera_hold_test m)
+    add_test(NAME controller_camera_hold_test COMMAND controller_camera_hold_test)
+
+    # The MISSION gimbal pitch law (src/gimbal_command.h): the joint angle, its signs, the
+    # first-order closed loop in a plant, the two feed-forwards as central differences, the row
+    # offset, the invalid cases, the clamp and the reference (gimbal_command_test.cpp).
+    add_executable(gimbal_command_test test/gimbal_command_test.cpp)
+    target_link_libraries(gimbal_command_test m)
+    add_test(NAME gimbal_command_test COMMAND gimbal_command_test)
+
+    # The hold's closed-loop bench on the golden test's Engagement: the inertness of the bench's
+    # additions against guidance_chain_golden::kLatch, and the law-on golden
+    # (test/attitude_decoupling_golden.h). Built with the package's Release flags like
+    # guidance_chain_test - the hashes depend on them. --bench / --calib / --sens / --trace are
+    # not run by ctest.
+    add_executable(attitude_decoupling_bench test/attitude_decoupling_bench.cpp)
+    target_link_libraries(attitude_decoupling_bench m)
+    add_test(NAME attitude_decoupling_bench COMMAND attitude_decoupling_bench)
+
+    # The spec's own law as a reference (test/so3_spec_reference.h) against the flying tail on the
+    # spec's Test 2, and the flying tail restated and pinned bit for bit on compute_control.
+    add_executable(so3_spec_reference_test test/so3_spec_reference_test.cpp)
+    target_link_libraries(so3_spec_reference_test m)
+    add_test(NAME so3_spec_reference_test COMMAND so3_spec_reference_test)
+
+    # The node's de-rotation path (the /fpv/gimbal stream at the box's stamp) under a roll and
+    # pitch shake with a fixed target: the spec's Test 1.
+    add_executable(derotation_shake_test test/derotation_shake_test.cpp)
+    target_link_libraries(derotation_shake_test m)
+    add_test(NAME derotation_shake_test COMMAND derotation_shake_test)
 endif()
 
 ament_package()

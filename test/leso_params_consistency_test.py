@@ -38,6 +38,12 @@ MISSION_SCRIPT = next((candidate for candidate in _MISSION_CANDIDATES if candida
                       _MISSION_CANDIDATES[2] if len(_MISSION_CANDIDATES) > 2 else _MISSION_CANDIDATES[0])
 # The batch runner that launches that script and the node binary, in the same directory.
 MISSION_BATCH = MISSION_SCRIPT.parent / "airsim_scenario_batch.py"
+# The gimbal executor's profiles (apm_bridge, a sibling package under the workspace's src/): the
+# executor's own limits the MISSION gimbal command must agree with. The nearest ancestor directory
+# that has the bridge wins; the bridge pins skip when none does (a checkout without the bridge).
+_BRIDGE_REL = Path("apm_bridge") / "parameters"
+BRIDGE_PARAMETERS = next((parent / _BRIDGE_REL for parent in ROOT.parents if (parent / _BRIDGE_REL).is_dir()), None)
+BRIDGE_PROFILES = ("custom_link_parameters.yaml", "sitl_parameters.yaml")
 LAUNCH = ROOT / "launch" / "launch_interceptor.py"
 CMAKE = ROOT / "CMakeLists.txt"
 HARNESS_PROFILE = ROOT / "config" / "harness_params.yaml"
@@ -656,7 +662,7 @@ class LesoParamsConsistencyTest(unittest.TestCase):
                          "tuning belongs in this file (or --param for a per-run change)")
         # the tuning this file carries is what a simulator flight flies: leso, the gimbal window,
         # the heading-rate limit, the speed caps
-        for name in ("leso.wo", "leso.N", "controller.gimbal_window_min_deg", "controller.max_yaw_rate",
+        for name in ("leso.wo", "leso.N", "gimbal.gimbal_window_min_deg", "controller.max_yaw_rate",
                      "controller.v_pn_ref", "physics.v_climb", "controller.turn_radius_cap_factor",
                      "estimation.gyro_attitude_during_mission", "controller.visual_speed_slope"):
             self.assertIn(name, params, name)
@@ -1241,7 +1247,8 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertFalse((ROOT / "src" / "relative_imm_ukf.h").exists(), "the estimator's header is gone")
         self.assertEqual(sorted(p.name for p in (ROOT / "src").glob("*.h")),
                          ["advanced_hybrid_controller.h", "attitude_increment_inserter.h", "camera_pose_history.h",
-                          "guidance_limits.h", "imu_strapdown.h", "interceptor_node.h", "leso_guidance.h", "utils.h"],
+                          "gimbal_command.h", "guidance_limits.h", "imu_strapdown.h", "interceptor_node.h",
+                          "leso_guidance.h", "utils.h"],
                          "the headers of src/: no estimator, the node under its new name")
         self.assertEqual(sorted(p.name for p in (ROOT / "src").glob("*.cpp")), ["interceptor_node.cpp"],
                          "the node's .cpp under its new name")
@@ -1571,6 +1578,675 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertRegex(launch, r"leso_\.reset\([^;]*;\s*last_leso_step_t_ = -1\.0;\s*leso_dbg_ = leso::LesoOutput\(\);")
         self.assertEqual(timer.count("last_leso_step_t_ = "), 1, "the step alone stamps the tick")
 
+    # The camera-azimuth hold from the observer's activation on (2026-12-29): three controller members
+    # (not LesoParams ones) - the hold's budget on its world-vertical rate, the share of it put on a
+    # rotation about the thrust axis first, and the lateral tilt reference's slew cap - declared like
+    # the controller's own, 0 = the law as before.
+    CAMERA_HOLD = (("controller.yaw_hold_rate_max", "yaw_hold_rate_max_", "set_yaw_hold_rate_max", "yaw hold rate must be finite and nonnegative"),
+                   ("controller.yaw_hold_twist_frac", "yaw_hold_twist_frac_", "set_yaw_hold_twist_frac", "yaw hold twist fraction must be finite"),
+                   ("controller.lateral_rate_max", "lateral_rate_max_", "set_lateral_rate_max", "lateral rate must be finite and nonnegative"))
+    HOLD_KEYS = tuple(name.split(".", 1)[1] for name, *_ in CAMERA_HOLD)
+
+    def test_camera_hold_settings(self):
+        """controller.yaw_hold_rate_max / yaw_hold_twist_frac / lateral_rate_max (2026-12-29): the
+        launch quarantine's camera-azimuth compensation carried over the rest of a mission - the hold's
+        budget on its world-vertical rate (launch.yaw_rate_max's unit), the share of the hold put on a
+        rotation about the thrust axis first, and the lateral tilt reference's slew cap, all gated on
+        the observer's activation. Controller members, so the declared defaults are pinned against
+        the controller's own (0 = the law as before, which is what a profile that omits them must get -
+        the frozen harness profile's and the bench profile's case), with their forwarding (once: no
+        second write after it), their validation and their declaration next to controller.max_yaw_rate;
+        the controller's gates with their counts, the hold's arithmetic (the quarantine's lines stay
+        verbatim), its place AFTER the heading error law's rail with the body-z clamp grown by the
+        budget alone, the lateral cap's min; their record in [LESO-CFG] (one literal, the three reads
+        in order before controller.turn_radius_cap_factor); and the node's 10 Hz line. Every pin
+        counts and orders, so a second write or a moved block fails it. The behaviour is
+        controller_camera_hold_test's. Several law pins match the raw text, indentation and
+        line breaks included: a comment or a blank line inside the hold block, the lateral cap or
+        the join fails this test although nothing moved - re-pin deliberately then (the order and
+        count pins are the point; the whitespace sensitivity is their price)."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        code = strip_comments(node)
+        controller = (ROOT / "src" / "advanced_hybrid_controller.h").read_text()
+        law = strip_comments(controller)
+        for name, member, setter, message in self.CAMERA_HOLD:
+            key = name.split(".", 1)[1]
+            with self.subTest(parameter=name):
+                self.assertIn(name, decl)
+                self.assertEqual(decl[name][0], "double")
+                self.assertEqual(as_number(decl[name][1]), 0.0,
+                                 "off by default: a profile that omits the key keeps the former law")
+                self.assertRegex(controller, r"double\s+%s = 0\.0;" % member)
+                forwarding = 'controller_->%s(this->get_parameter("%s").as_double());' % (setter, name)
+                self.assertEqual(node.count(forwarding), 1, "the setting must reach the controller, once")
+                self.assertEqual(len(re.findall(r"controller_->%s\(" % setter, node)), 1,
+                                 "no second call after the forwarding")
+                self.assertEqual(node.count('get_parameter("%s")' % name), 2,
+                                 "read back exactly twice: the forwarding and the [LESO-CFG] record")
+                if key == "yaw_hold_twist_frac":
+                    self.assertIn("if (!std::isfinite(v))\n"
+                                  "            throw std::invalid_argument(\"%s\");\n"
+                                  "        %s = clamp(v, 0.0, 1.0);" % (message, member),
+                                  controller, "the fraction must be validated and clamped to [0, 1] before it reaches the law")
+                    self.assertEqual(controller.count("%s = clamp(v, 0.0, 1.0);" % member), 1, "one writer: its setter")
+                else:
+                    self.assertIn("if (!std::isfinite(v) || v < 0.0)\n"
+                                  "            throw std::invalid_argument(\"%s\");\n"
+                                  "        %s = v;" % (message, member),
+                                  controller, "the setting must be validated before it reaches the law")
+                    self.assertEqual(len(re.findall(r"(?<!\w)%s = v;" % member, controller)), 1,
+                                     "one writer: its setter (launch_lateral_rate_max_ is another member)")
+                # declared with the controller's own: after max_yaw_rate, before axial_along_los
+                # (the block ended with the gimbal window until it moved into the gimbal group)
+                self.assertLess(node.index('declare_parameter<double>("controller.max_yaw_rate"'),
+                                node.index('declare_parameter<double>("%s"' % name))
+                self.assertLess(node.index('declare_parameter<double>("%s"' % name),
+                                node.index('declare_parameter<bool>("controller.axial_along_los"'))
+        # declared in the order of the format's reads below
+        declared_at = [node.index('declare_parameter<double>("%s"' % name) for name, *_ in self.CAMERA_HOLD]
+        self.assertEqual(declared_at, sorted(declared_at), "the three are declared in this order")
+        # the gates: once each, in the controller's source (the launch quarantine's own gate is
+        # launch_quarantine &&, pinned by test_launch_quarantine_settings; the hold's is the observer's
+        # activation, and the lateral cap's the same once the observer is active)
+        self.assertEqual(controller.count("leso.active && yaw_hold_rate_max_ > 0.0"), 1)
+        self.assertEqual(controller.count("leso.active && lateral_rate_max_ > 0.0"), 1)
+        self.assertEqual(controller.count("yaw_hold_rate_max_ > 0.0"), 1, "no other reader of the budget gates on it")
+        self.assertIn("if (leso.active && yaw_hold_rate_max_ > 0.0 && std::isfinite(boresight_el_meas) &&\n"
+                      "                omega_world.allFinite()) {", controller)
+        # the hold's block: read from omega_world before any heading term enters it (the block ends
+        # where the heading channel's comment begins), the fade line, the swing through the shared
+        # function, the thrust-axis sensitivity behind the fraction, the Tikhonov part (0.0625 = g0^2,
+        # g0 = 0.25) and the world part as what it left, the diagnostics
+        hold_start = controller.index("if (leso.active && yaw_hold_rate_max_ > 0.0")
+        hold_end = controller.index("// The heading channel keeps its own law", hold_start)
+        hold = controller[hold_start:hold_end]
+        self.assertIn("const double fade = clamp((c_hor2 - 0.1) / 0.1, 0.0, 1.0);\n"
+                      "                last_debug_.yaw_hold_fade = fade;\n"
+                      "                if (fade > 0.0) {", hold, "the zenith fade, the quarantine's")
+        self.assertIn("const double swing = cameraAzimuthRate(omega_world, c_w, y_b, c_hor2, max_body_rate_);", hold)
+        # ...on the camera's axis (the boresight's azimuth and elevation) and the joint's (the body's
+        # left axis): a refactor that keeps the lines but changes either source fails here, not only
+        # in controller_camera_hold_test
+        self.assertIn("std::cos(az_bore) * c_hor, std::sin(az_bore) * c_hor,\n"
+                      "                                              std::sin(boresight_el_meas));\n"
+                      "                    const Eigen::Vector3d y_b = R_b2n.col(1);\n"
+                      "                    const double swing = cameraAzimuthRate(", hold,
+                      "the hold's camera axis is the boresight's and its joint axis the body's left")
+        self.assertNotIn("az_los", hold, "the hold reads the camera's azimuth, never the sight line's")
+        self.assertIn("if (yaw_hold_twist_frac_ > 0.0)\n"
+                      "                        sens = cameraAzimuthRate(z_meas, c_w, y_b, c_hor2, max_body_rate_);", hold,
+                      "the sensitivity to a rotation about the thrust axis, asked only with the fraction on")
+        self.assertIn("const double twist = clamp(-yaw_hold_twist_frac_ * swing * sens / (sens * sens + 0.0625),\n"
+                      "                                               -yaw_hold_rate_max_, yaw_hold_rate_max_) * fade;", hold)
+        # the world-vertical part (2026-12-29, after the flights): what the thrust-axis part left, with
+        # a budget of (1 - fraction) x budget, cancelled in full up to it, let go linearly to nothing at
+        # three times it, the fade after; pinned line for line and by the count of its budget reads
+        self.assertIn("const double resid = swing + twist * sens;\n"
+                      "                    const double world_budget = (1.0 - yaw_hold_twist_frac_) * yaw_hold_rate_max_;\n"
+                      "                    const double mag = std::abs(resid);\n"
+                      "                    double world = 0.0;\n"
+                      "                    if (mag <= world_budget)\n"
+                      "                        world = -resid;\n"
+                      "                    else if (mag < 3.0 * world_budget)\n"
+                      "                        world = -(resid / mag) * world_budget * (3.0 * world_budget - mag) / (2.0 * world_budget);\n"
+                      "                    world *= fade;", hold,
+                      "the world-vertical part: in full up to its budget, a linear let-go to nothing at three times it, the fade after")
+        self.assertEqual(hold.count("world_budget"), 6, "its budget is read exactly where the law reads it (the budget, the two bounds, twice in the let-go)")
+        self.assertNotIn("const double world = clamp(", hold, "no hard clamp on the world-vertical part: a swing it cannot cancel is let go, not fought")
+        self.assertEqual(controller.count("last_debug_.yaw_hold_swing = swing;"), 1)
+        self.assertEqual(controller.count("last_debug_.yaw_hold_world = world;"), 1)
+        # ...and nothing of the hold enters the heading error law: the block adds nothing to
+        # omega_world, which the heading law then takes its rail on
+        self.assertNotIn("omega_world(2) +=", hold)
+        self.assertEqual(controller.count("omega_world(2) += K_yaw * los_az_err + yaw_roll_comp;"), 1,
+                         "the error law's line stands as it was: the hold is not folded into it")
+        self.assertLess(hold_end, controller.index("omega_world(2) += K_yaw * los_az_err + yaw_roll_comp;"),
+                        "the hold reads the tilt channel's rotation before the heading term enters it")
+        # the diagnostics are cleared on every tick, before the boost's branch (so the boost's attitude
+        # hold leaves them cleared: a stale hold must not join the boost's rates)
+        self.assertEqual(controller.count("last_debug_.yaw_hold_swing = std::numeric_limits<double>::quiet_NaN();"), 1)
+        self.assertLess(controller.index("last_debug_.yaw_hold_swing = std::numeric_limits<double>::quiet_NaN();"),
+                        controller.index("if (launch_hold) {"))
+        self.assertLess(controller.index("if (launch_hold) {"), hold_start, "the hold lives in the guidance branch, not the boost's")
+        self.assertEqual(law.count("last_debug_.yaw_hold_twist = 0.0;"), 1)
+        self.assertEqual(law.count("last_debug_.yaw_hold_world = 0.0;"), 1)
+        self.assertEqual(law.count("last_debug_.yaw_hold_fade = 0.0;"), 1)
+        # the hold joins the body rates AFTER the error law's rail: the first clamp, then the join, then
+        # the clamp again - body z to min(max_body_rate, yaw_lim + the budget) alone, roll and pitch to
+        # max_body_rate - and nothing after it but the return
+        first_clamp = ("Eigen::Vector3d rates(clamp(omega_body(0), -max_body_rate_, max_body_rate_),\n"
+                       "                              clamp(omega_body(1), -max_body_rate_, max_body_rate_),\n"
+                       "                              clamp(omega_body(2), -yaw_lim, yaw_lim));")
+        self.assertEqual(controller.count(first_clamp), 1)
+        self.assertIn("if (launch_quarantine && launch_yaw_rate_max_ > 0.0 && !launch_hold)\n"
+                      "            yaw_lim = std::min(max_body_rate_, launch_yaw_rate_max_ + yaw_lim);", controller,
+                      "the quarantine's own rail growth stands as it was")
+        join = "if (!std::isnan(last_debug_.yaw_hold_swing)) {"
+        self.assertEqual(controller.count(join), 1)
+        # (the thrust-axis part is the body's own z - R^T of z_meas - added in the BODY frame. The
+        #  first version added the world vector z_meas x rate to the body rates, which reads as a
+        #  pitch-like turn of rate x sin(tilt) that moves the thrust axis (controller_camera_hold_test,
+        #  2026-12-29); the unmapped form is refused here too, on the comment-stripped text so that a
+        #  comment between the two lines of the sum does not hide it)
+        self.assertNotIn("z_meas * last_debug_.yaw_hold_twist", law,
+                         "the thrust-axis rate must not be added as the world vector b3: read as body rates it moves the thrust axis")
+        self.assertRegex(law,
+                         r"if \(!std::isnan\(last_debug_\.yaw_hold_swing\)\) \{\n"
+                         r"            const Eigen::Vector3d extra = R_b2n\.transpose\(\) \* \(Eigen::Vector3d::UnitZ\(\) \* last_debug_\.yaw_hold_world\)\n"
+                         r"                                        \+ Eigen::Vector3d::UnitZ\(\) \* last_debug_\.yaw_hold_twist;\n"
+                         r"            rates \+= extra;\n"
+                         r"            const double yaw_lim_hold = std::min\(max_body_rate_, yaw_lim \+ yaw_hold_rate_max_\);\n"
+                         r"            rates = Eigen::Vector3d\(clamp\(rates\(0\), -max_body_rate_, max_body_rate_\),\n"
+                         r"                                    clamp\(rates\(1\), -max_body_rate_, max_body_rate_\),\n"
+                         r"                                    clamp\(rates\(2\), -yaw_lim_hold, yaw_lim_hold\)\);\n"
+                         r"        \}\n"
+                         r"        return \{throttle, rates\(0\), rates\(1\), rates\(2\)\};",
+                         msg="the hold's part: the world-vertical rate as a rotation about the world vertical, the thrust-axis "
+                             "part as a rotation about the body's z (the thrust axis, in the body), joined once, then the clamp again")
+        self.assertEqual(controller.count("const double yaw_lim_hold = std::min(max_body_rate_, yaw_lim + yaw_hold_rate_max_);"), 1)
+        self.assertEqual(controller.count("rates += extra;"), 1)
+        self.assertEqual(controller.count("return {throttle, rates(0), rates(1), rates(2)};"), 1)
+        self.assertLess(hold_end, controller.index(first_clamp), "the hold is computed before the first clamp, joined after it")
+        self.assertLess(controller.index(first_clamp), controller.index(join), "the hold joins after the error law has taken its rail")
+        self.assertLess(controller.index(join), controller.index("rates += extra;"))
+        self.assertLess(controller.index("rates += extra;"), controller.index("const double yaw_lim_hold"))
+        self.assertLess(controller.index("const double yaw_lim_hold"), controller.index("return {throttle, rates(0), rates(1), rates(2)};"))
+        self.assertNotIn("omega_world(2) = clamp(omega_world(2), -max_yaw_rate_, max_yaw_rate_);", law,
+                         "the error law's world rate is not clamped at max_yaw_rate (its rail is the body's z)")
+        # the lateral cap: tightened by min (never raised) once the observer is active, in force on the
+        # lateral slew alone - the forward reference's slew above it keeps max_att_rate - and reported
+        self.assertIn("double lateral_rate = (launch_quarantine && launch_lateral_rate_max_ > 0.0)\n"
+                      "                                                ? std::min(max_att_rate_, launch_lateral_rate_max_) : max_att_rate_;",
+                      controller, "the quarantine's cap stands as it was")
+        self.assertIn("if (leso.active && lateral_rate_max_ > 0.0)\n"
+                      "                    lateral_rate = std::min(lateral_rate, lateral_rate_max_);", controller)
+        self.assertIn("last_debug_.lateral_rate = lateral_rate;\n"
+                      "                const double max_dtilt_l = lateral_rate * dt;\n"
+                      "                tilt_left = clamp(tilt_left, last_tilt_left_ - max_dtilt_l, last_tilt_left_ + max_dtilt_l);",
+                      controller)
+        self.assertIn("const double max_dtilt = max_att_rate_ * dt;\n"
+                      "                tilt_fwd  = clamp(tilt_fwd,  last_tilt_fwd_  - max_dtilt, last_tilt_fwd_  + max_dtilt);",
+                      controller, "the forward reference keeps the common governor")
+        self.assertEqual(law.count("last_debug_.lateral_rate = max_att_rate_;"), 1,
+                         "cleared to the common governor's on every tick (a tick with dt <= 0 reports it)")
+        self.assertEqual(law.count("last_debug_.lateral_rate = "), 2, "the reset, and the block that tightens it")
+        self.assertLess(controller.index("last_debug_.lateral_rate = max_att_rate_;"), controller.index("if (has_last_att_) {"))
+        # the shared function is a second copy of the quarantine's four lines: those stay verbatim
+        # (pinned by test_launch_quarantine_settings too), and the function's own lines are its arithmetic
+        self.assertEqual(controller.count("inline double cameraAzimuthRate("), 1)
+        self.assertIn("inline double cameraAzimuthRate(const Eigen::Vector3d& omega_world, const Eigen::Vector3d& c_w,\n"
+                      "                                const Eigen::Vector3d& y_b, double c_hor2, double max_rate)\n"
+                      "{\n"
+                      "    const double authority = y_b.cross(c_w)(2);\n"
+                      "    const double w_s = clamp(-omega_world.cross(c_w)(2) * authority / (authority * authority + 0.04),\n"
+                      "                             -3.0 * max_rate, 3.0 * max_rate);\n"
+                      "    return (omega_world(2) - omega_world.dot(c_w) * c_w(2) + w_s * y_b(2)) / c_hor2;\n"
+                      "}", controller)
+        self.assertEqual(controller.count("const double authority = y_b.cross(c_w)(2);"), 2, "the function's and the quarantine's")
+        self.assertEqual(controller.count("yaw_roll_comp = -fade * (omega_world(2) - omega_world.dot(c_w) * c_w(2) + w_s * y_b(2)) / c_hor2;"), 1)
+        self.assertEqual(controller.count("launch_quarantine && launch_yaw_rate_max_ > 0.0"), 3, "the quarantine's gate count is unchanged")
+        self.assertEqual(controller.count("const double fade = clamp((c_hor2 - 0.1) / 0.1, 0.0, 1.0);"), 2, "the quarantine's fade and the hold's")
+        # [LESO-CFG]: one literal, between the image cap's and the bank taper's, part of the format (no
+        # string argument after it); the three reads in order, before controller.turn_radius_cap_factor,
+        # and the record carries exactly the fifteen values of its literals
+        self.assertEqual(node.count('"hold=%.2f/%.2f lat=%.2f "'), 1)
+        self.assertRegex(code, r'"Rwin=%\.2f imgFloor=%\.1f launchV=%\.1f termR=%\.1f imgSlope=%\.4f "\s+'
+                               r'"hold=%\.2f/%\.2f lat=%\.2f "\s+"cap=%\.2f bank=%\.0f/%\.0f ssClimb=%\.2f')
+        self.assertNotIn('"hold=%.2f/%.2f lat=%.2f ",', node, "the literal is part of the format, not a string argument")
+        record = node.split('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f"', 1)[1].split(");", 1)[0]
+        reads = re.findall(r'get_parameter\("([^"]+)"\)', record)
+        # the literal's own arguments come first (stand=, gyro=, yawff=, elTermMax=), then the hold's
+        # three, then the twelve test_standing_start_climb_margin pins
+        at = reads.index("controller.yaw_hold_rate_max")
+        self.assertEqual(reads[:at], ["controller.ground_launch_pn", "estimation.gyro_attitude_during_mission"],
+                         "the hold's reads follow the literal's own arguments")
+        self.assertEqual(reads[at:at + 4], [name for name, *_ in self.CAMERA_HOLD] + ["controller.turn_radius_cap_factor"],
+                         "the record reads the three, in the format's order, before controller.turn_radius_cap_factor")
+        self.assertEqual(len(reads), 17, "the record's reads: the literal's two, the hold's three, then the twelve of test_standing_start_climb_margin")
+        # the node's 10 Hz line: the format once, and the six values in its order
+        self.assertEqual(node.count('"hold swing=%.2f sens=%.2f twist=%.2f world=%.2f fade=%.2f lat=%.2f"'), 1)
+        self.assertRegex(code, r'"hold swing=%\.2f sens=%\.2f twist=%\.2f world=%\.2f fade=%\.2f lat=%\.2f",\s*'
+                                r'controller_->last_debug_\.yaw_hold_swing,\s*controller_->last_debug_\.yaw_hold_sens,\s*'
+                                r'controller_->last_debug_\.yaw_hold_twist,\s*controller_->last_debug_\.yaw_hold_world,\s*'
+                                r'controller_->last_debug_\.yaw_hold_fade,\s*controller_->last_debug_\.lateral_rate\);')
+        self.assertLess(node.index('"hold swing=%.2f sens=%.2f twist=%.2f world=%.2f fade=%.2f lat=%.2f"'),
+                        node.index("void InterceptorNode::mission_launch_callback("),
+                        "the line belongs to the control timer")
+        # the main profile carries the three at 0.0 (the law as before until the A/B of the design
+        # admits them), right after max_yaw_rate; the frozen harness profile and the bench profile
+        # omit them (or carry 0.0): a key left out runs at the declared 0
+        params = yaml.safe_load(YAML.read_text())["interceptor_node"]["ros__parameters"]["controller"]
+        keys = list(params)
+        for key in self.HOLD_KEYS:
+            self.assertEqual(params.get(key), 0.0, f"controller.{key}: the profile carries it at 0 = the law as before")
+        self.assertEqual(keys[keys.index("max_yaw_rate") + 1:keys.index("max_yaw_rate") + 4], list(self.HOLD_KEYS),
+                         "after max_yaw_rate, in this order")
+        self.assertEqual(keys[keys.index(self.HOLD_KEYS[-1]) + 1], "enable_fov_clamp")
+        for profile in (HARNESS_PROFILE, BENCH_PROFILE):
+            branch = yaml.safe_load(profile.read_text())["interceptor_node"]["ros__parameters"].get("controller", {})
+            for key in self.HOLD_KEYS:
+                self.assertTrue(key not in branch or (isinstance(branch[key], (int, float)) and branch[key] == 0),
+                                f"{profile.name}: controller.{key} is omitted or 0.0, never set")
+
+
+    # ---- the MISSION gimbal command (2026-12-29) ---------------------------------------------------------
+    GIMBAL_H = ROOT / "src" / "gimbal_command.h"
+    # (parameter, type, declared default): the two law defaults are the law's struct members, so
+    # their declared default is the member's name and the value is pinned against the header below
+    GIMBAL_PARAMETERS = (
+        ("gimbal.command_enable", "bool", "false"),
+        ("gimbal.tracking_gain", "double", "gimbal_cmd_params_.gain"),
+        ("gimbal.error_rate_max", "double", "gimbal_cmd_params_.error_rate_max"),
+        ("gimbal.body_feedforward", "double", "gimbal_cmd_params_.body_ff"),
+        ("gimbal.command_require_observer", "bool", "false"),
+    )
+
+    def test_gimbal_command_settings(self):
+        """gimbal.command_enable / tracking_gain / error_rate_max / body_feedforward /
+        command_require_observer and topics.gimbal_command (2026-12-29): the MISSION gimbal pitch
+        law moved into this node (src/gimbal_command.h) with apm_bridge as its executor. Header-only
+        and setter-free: the node declares the six, reads each back exactly once into the law's
+        parameter struct and the two flags (validated: the gain and the error-rate bound positive,
+        the feed-forward in [0, 1]), and the publisher is
+        created only when the command is enabled - so a profile that leaves the switch off gets the
+        graph of before. Pinned here: the declarations and their defaults against the law's struct
+        (a profile that omits a key gets the same value either way), the profile's block (the
+        command on since 2026-12-30, and the command topic present in the profile's topics exactly
+        when it is on: the topics test asserts that set exactly), the publisher's
+        gate inside the constructor, the [GIMBAL-CMD] line, the per-tick gcmd line and the whole
+        publishing block (the reference's arguments - no per-frame box flag: validity reads the
+        time of the last box alone - the law's inputs in order, the stamp, the pose-age gate on the
+        command) before the timer's mission branches, the isolation of the law from the controller
+        and the observer (the goldens cannot see it), and the executor's constants the law must
+        agree with (600 deg/s, the 0.5 s los_timeout, the 0.1 s command_timeout = the pose timeout,
+        the FOR pairing). The law's
+        behaviour is gimbal_command_test's; the graph and the start-up lines are the topics and the
+        start-up tests'."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        code = strip_comments(node)
+        header = NODE_H.read_text()
+        law_code = strip_comments(self.GIMBAL_H.read_text())
+        params = yaml.safe_load(YAML.read_text())["interceptor_node"]["ros__parameters"]
+        # the declarations: once each, with these defaults; the law's two against its struct
+        for name, type_, default in self.GIMBAL_PARAMETERS:
+            with self.subTest(parameter=name):
+                self.assertEqual(decl.get(name), (type_, default), "declared once, with this default")
+                self.assertEqual(node.count('declare_parameter<%s>("%s"' % (type_, name)), 1)
+        self.assertEqual(decl.get("topics.gimbal_command"), ("std::string", '"/fpv/gimbal_command"'))
+        self.assertEqual(node.count('declare_parameter<std::string>("topics.gimbal_command"'), 1)
+        self.assertRegex(law_code,
+                         r"struct GimbalCommandParams\s*\{[^}]*double gain = 3\.0;[^}]*"
+                         r"double error_rate_max = kGimbalCommandErrorRateMax;[^}]*double body_ff = 0\.0;[^}]*\};",
+                         "the law's defaults: gain 3.0, error_rate_max the law's bound, body_ff 0.0 (what the node declares)")
+        self.assertIn("inline constexpr double kGimbalCommandErrorRateMax = 15.0 * M_PI / 180.0;", law_code,
+                      "the error-rate bound is 15 deg/s: the camera motion towards the target stays inside what the "
+                      "simulator's tracker follows (gain 6 asked for 48 deg/s on an 8 deg offset and ran away, 2026-12-29)")
+        self.assertIn("inline constexpr double kGimbalCommandErrorRateMax = 15.0 * M_PI / 180.0;\nstruct GimbalCommandInputs", law_code,
+                      "defined before the struct whose default reads it")
+        self.assertRegex(law_code,
+                         r"out\.rate = std::clamp\(std::clamp\(p\.gain \* out\.err, -p\.error_rate_max, p\.error_rate_max\) \+\s*"
+                         r"out\.ff_los \+ p\.body_ff \* out\.ff_body,\s*"
+                         r"-kGimbalCommandRateMax, kGimbalCommandRateMax\);",
+                         "the bound is on gain x err alone; the feed-forwards are added outside it and the clamp outside that")
+        self.assertIn("GimbalCommandParams gimbal_cmd_params_;", header, "default-constructed: its members are the law's defaults")
+        self.assertNotRegex(header, r"GimbalCommandParams\s+gimbal_cmd_params_\s*\{")
+        self.assertIn('#include "gimbal_command.h"', header, "the node includes the law")
+        # read back exactly once (the load) and written once each, from those parameters: no setter
+        for name, member, read in (("gimbal.tracking_gain", "gain", "as_double"),
+                                   ("gimbal.error_rate_max", "error_rate_max", "as_double"),
+                                   ("gimbal.body_feedforward", "body_ff", "as_double")):
+            with self.subTest(parameter=name):
+                self.assertEqual(node.count('get_parameter("%s")' % name), 1, "read back exactly once: the load")
+                self.assertEqual(code.count('gimbal_cmd_params_.%s = this->get_parameter("%s").%s();' % (member, name, read)), 1,
+                                 "the load writes the law's parameter from the parameter")
+                self.assertEqual(len(re.findall(r"gimbal_cmd_params_\.%s\s*=(?!=)" % member, code)), 1,
+                                 "one writer: no setter, no second write")
+        for name, flag in (("gimbal.command_enable", "gimbal_cmd_enable_"),
+                           ("gimbal.command_require_observer", "gimbal_cmd_require_observer_")):
+            with self.subTest(parameter=name):
+                self.assertEqual(node.count('get_parameter("%s")' % name), 1, "read back exactly once: the load")
+                self.assertEqual(code.count('%s = this->get_parameter("%s").as_bool();' % (flag, name)), 1)
+                self.assertEqual(len(re.findall(r"%s\s*=(?!=)" % flag, code)), 1, "one writer")
+        self.assertEqual(node.count('get_parameter("topics.gimbal_command")'), 1, "the publisher alone reads the topic")
+        # validated before anything consumes them: the gain finite and positive, the feed-forward in [0, 1]
+        self.assertEqual(node.count('throw std::invalid_argument("gimbal tracking gain must be finite and positive");'), 1)
+        self.assertEqual(node.count('throw std::invalid_argument("gimbal body feed-forward must be finite in [0, 1]");'), 1)
+        self.assertIn('if (!std::isfinite(gimbal_cmd_params_.gain) || gimbal_cmd_params_.gain <= 0.0)\n'
+                      '        throw std::invalid_argument("gimbal tracking gain must be finite and positive");', code)
+        self.assertIn('if (!std::isfinite(gimbal_cmd_params_.body_ff) || gimbal_cmd_params_.body_ff < 0.0 || gimbal_cmd_params_.body_ff > 1.0)\n'
+                      '        throw std::invalid_argument("gimbal body feed-forward must be finite in [0, 1]");', code)
+        self.assertIn('if (!std::isfinite(gimbal_cmd_params_.error_rate_max) || gimbal_cmd_params_.error_rate_max <= 0.0)\n'
+                      '        throw std::invalid_argument("gimbal error rate max must be finite and positive");', code)
+        self.assertEqual(node.count('throw std::invalid_argument("gimbal error rate max must be finite and positive");'), 1)
+        load = self.function_text("load_parameters")
+        load = strip_comments(load)
+        # the load order (the [GIMBAL-CMD] line reads the members after it): the switch, the gain,
+        # the feed-forward, the observer requirement, then the two validations
+        order = ["gimbal_cmd_enable_ = this->get_parameter", "gimbal_cmd_params_.gain = this->get_parameter",
+                 "gimbal_cmd_params_.error_rate_max = this->get_parameter",
+                 "gimbal_cmd_params_.body_ff = this->get_parameter", "gimbal_cmd_require_observer_ = this->get_parameter",
+                 'throw std::invalid_argument("gimbal tracking gain must be finite and positive");',
+                 'throw std::invalid_argument("gimbal error rate max must be finite and positive");',
+                 'throw std::invalid_argument("gimbal body feed-forward must be finite in [0, 1]");']
+        positions = [load.index(piece) for piece in order]
+        self.assertEqual(positions, sorted(positions), "the load order: the switch, the gain, the feed-forward, the requirement, the validations")
+        # the publisher is created only when the command is enabled, inside the constructor, after
+        # the load, with the one-shot no-subscriber warning two seconds on
+        constructor = node[node.index('InterceptorNode::InterceptorNode() : Node("interceptor_node") {'):
+                           node.index("\nvoid InterceptorNode::declare_parameters() {")]
+        self.assertEqual(node.count("create_publisher<quadrotor_msgs::msg::GimbalCommand>("), 1)
+        self.assertEqual(node.count("gimbal_cmd_pub_ = "), 1, "one publisher")
+        self.assertRegex(constructor,
+                         r'if \(gimbal_cmd_enable_\) \{\s*'
+                         r'const std::string gimbal_cmd_topic = this->get_parameter\("topics\.gimbal_command"\)\.as_string\(\);\s*'
+                         r'gimbal_cmd_pub_ = this->create_publisher<quadrotor_msgs::msg::GimbalCommand>\(\s*'
+                         r'gimbal_cmd_topic, rclcpp::QoS\(rclcpp::KeepLast\(10\)\)\.best_effort\(\)\);',
+                         msg="the publisher is created under the switch alone, on the parameter's topic")
+        self.assertLess(constructor.index("load_parameters();"), constructor.index("if (gimbal_cmd_enable_) {"),
+                        "the switch is loaded before the gate reads it")
+        self.assertEqual(constructor.count("gimbal_cmd_warn_timer_->cancel();"), 1, "the warning is one shot")
+        self.assertIn("if (gimbal_cmd_pub_->get_subscription_count() == 0)", constructor)
+        self.assertIn("create_wall_timer(std::chrono::seconds(2),", constructor, "said once the graph has settled")
+        self.assertEqual(node.count('"[GIMBAL-CMD] no subscriber on %s: apm_bridge is older than the gimbal command or has "'), 1)
+        # [GIMBAL-CMD]: one literal, its four arguments in order (the topic, the gain, the feed-forward, the flag as int)
+        self.assertEqual(node.count('"[GIMBAL-CMD] topic=%s gain=%.1f ff=%.2f requireObserver=%d'), 1)
+        self.assertRegex(code,
+                         r'"\[GIMBAL-CMD\] topic=%s gain=%\.1f ff=%\.2f requireObserver=%d: the MISSION gimbal rates "\s*'
+                         r'"apm_bridge executes \(its own line-of-sight law while this command is invalid or stale\)",\s*'
+                         r'gimbal_cmd_topic\.c_str\(\), gimbal_cmd_params_\.gain, gimbal_cmd_params_\.body_ff,\s*'
+                         r'\(int\)gimbal_cmd_require_observer_\);',
+                         msg="the [GIMBAL-CMD] line: the literal, then the topic, gain, feed-forward and the flag as int")
+        self.assertLess(constructor.index('"[GIMBAL-CMD] topic='), constructor.index("gimbal_cmd_warn_timer_ = "),
+                        "the line is printed before the warning timer is armed")
+        # the per-tick line: the literal once, its seven values in order, inside the control timer
+        self.assertEqual(node.count('"gcmd valid=%d obs=%d elRefDeg=%.1f errDeg=%+.1f ffLos=%+.2f ffBody=%+.2f cmd=%+.2f"'), 1)
+        timer = self.function_text("control_timer_callback")
+        self.assertRegex(timer,
+                         r'"gcmd valid=%d obs=%d elRefDeg=%\.1f errDeg=%\+\.1f ffLos=%\+\.2f ffBody=%\+\.2f cmd=%\+\.2f",\s*'
+                         r'\(int\)gcmd_msg\.valid, \(int\)gref\.from_observer, gref\.el \* 180\.0 / M_PI, gcmd\.err \* 180\.0 / M_PI,\s*'
+                         r'gcmd\.ff_los, gcmd\.ff_body, gcmd_msg\.rate\.y\);',
+                         msg="the gcmd line: valid, from_observer, the reference elevation and the error both in deg, the "
+                             "two feed-forwards and the published rate.y, in that order (the two angles say Deg)")
+        self.assertGreater(timer.index('"gcmd valid='), timer.index("gimbal_cmd_pub_->publish(gcmd_msg);"), "logged after the publish")
+        # the publish: once; the block sits after the camera pose is in hand and before the timer's
+        # first mission branch (the capture hold, the terminal dropout) and before compute_control
+        self.assertEqual(node.count("gimbal_cmd_pub_->publish(gcmd_msg);"), 1)
+        publish_at = node.index("gimbal_cmd_pub_->publish(gcmd_msg);")
+        self.assertGreater(publish_at, node.index("const double az_bore ="))
+        for later in ("    if (captured_) {", "if (terminal_dropout) {", "const double capture_range = capture_range_;",
+                      "controller_->compute_control("):
+            self.assertLess(publish_at, node.index(later), f"the publish precedes {later.strip()}")
+        self.assertEqual(node.count("gcmd_msg.header.stamp = now;"), 1, "the stamp is the ROS clock")
+        self.assertNotIn("stamp = t_now", node, "never the IMU time")
+        self.assertEqual(node.count("gcmd_msg.rate.y = gcmd_msg.valid ? gcmd.rate : 0.0;"), 1,
+                         "an invalid command never publishes a NaN rate")
+        # the whole block: the reference's arguments in order (the observer's state or the carried
+        # sight line and the carried rates, the clock, the last box time, the requirement - no
+        # per-frame box flag: validity reads the time of the last box alone), the last box time
+        # refreshed on a frame with a box, the law's inputs in order (the sight line from the
+        # reference's elevation and azimuth, its rate vector, the optical axis and the joint axis
+        # from the camera pose, the previous tick's command turned into the world), the validity
+        # gate on the pose in hand AND fresh
+        block = [
+            "if (gimbal_cmd_pub_) {",
+            "if (cache.has_bbox && cache.update_time != gcmd_last_box_frame_) {",
+            "gcmd_last_box_frame_ = cache.update_time;",
+            "gcmd_last_box_time_ = now.seconds();",
+            "}",
+            "double gcmd_az = az_guid, gcmd_el = el_guid;",
+            "if (!lout.valid && !cache.has_bbox && cache.valid) {",
+            "const double delay = clamp(now.seconds() - cache.source_time, 0.0, 0.25);",
+            "gcmd_az = wrapAngle(cache.los_az_world + cache.los_rate * delay);",
+            "gcmd_el = cache.los_el + cache.los_el_rate * delay;",
+            "}",
+            "const GimbalCommandReference gref = gimbalCommandReference(",
+            "lout.valid, lout.lam_az, lout.lam_el, lout.x2_az_f, lout.x2_el_f,",
+            "gcmd_az, gcmd_el, cache.los_rate, cache.los_el_rate,",
+            "now.seconds(), gcmd_last_box_time_, gimbal_cmd_require_observer_);",
+            "const bool gcmd_frozen = captured_ || (!cache.has_bbox && has_frozen_cmd_ && last_good_range_ < coast_range);",
+            "const bool gcmd_ok = gref.valid && have_gimbal_pose && !gcmd_frozen &&",
+            "gimbalPoseFresh(now.seconds(), gimbal_pose_arrival);",
+            "GimbalCommandInputs gcmd_in;",
+            "if (gcmd_ok) {",
+            "gcmd_in.los = Eigen::Vector3d(std::cos(gref.el) * std::cos(gref.az),",
+            "std::cos(gref.el) * std::sin(gref.az), std::sin(gref.el));",
+            "gcmd_in.los_rate = losRateVector(gref.az, gref.el, gref.az_rate, gref.el_rate);",
+            "gcmd_in.c = R_c2n_gimbal.col(2);",
+            "gcmd_in.y_joint = -R_c2n_gimbal.col(0);",
+            "gcmd_in.omega_cmd = R_b2n * last_cmd_;",
+            "}",
+            "const GimbalCommandOutput gcmd = gimbalPitchRateCommand(gcmd_in, gimbal_cmd_params_);",
+            "quadrotor_msgs::msg::GimbalCommand gcmd_msg;",
+            "gcmd_msg.header.stamp = now;",
+            "gcmd_msg.header.frame_id = \"camera_frame\";",
+            "gcmd_msg.valid = gcmd_ok && gcmd.ok;",
+            "gcmd_msg.rate.y = gcmd_msg.valid ? gcmd.rate : 0.0;",
+            "gimbal_cmd_pub_->publish(gcmd_msg);",
+        ]
+        self.assertRegex(code, r"\s*".join(re.escape(piece) for piece in block),
+                         msg="the publishing block, piece by piece in order (the gcmd line follows the publish)")
+        for once in ("gcmd_last_box_time_ = now.seconds();", "gcmd_in.los = Eigen::Vector3d(",
+                     "gcmd_in.los_rate = losRateVector(gref.az, gref.el, gref.az_rate, gref.el_rate);",
+                     "gcmd_in.c = R_c2n_gimbal.col(2);", "gcmd_in.y_joint = -R_c2n_gimbal.col(0);",
+                     "gcmd_in.omega_cmd = R_b2n * last_cmd_;", "gimbalPoseFresh(now.seconds(), gimbal_pose_arrival);",
+                     "gcmd_msg.valid = gcmd_ok && gcmd.ok;"):
+            self.assertEqual(code.count(once), 1, f"once: {once}")
+        self.assertEqual(len(re.findall(r"gimbalCommandReference\(", code)), 1, "one reference call")
+        self.assertEqual(len(re.findall(r"gimbalPitchRateCommand\(", code)), 1, "one law call")
+        self.assertRegex(header, r"double gcmd_last_box_time_ = std::numeric_limits<double>::quiet_NaN\(\);",
+                         "no box seen yet: the last box time starts NaN, which the reference reads as not fresh")
+        # the 0.5 s is realised in the node: the box time is refreshed on a NEW frame with a box (a
+        # frame without one, the tracker's lost-target message, does not refresh it), and the mission
+        # reset clears it with the rest of the mission state
+        self.assertEqual(code.count("gcmd_last_box_time_ = now.seconds();"), 1, "refreshed in one place: on a new frame with a box")
+        self.assertLess(code.index("if (cache.has_bbox && cache.update_time != gcmd_last_box_frame_) {"),
+                       code.index("now.seconds(), gcmd_last_box_time_, gimbal_cmd_require_observer_);"),
+                       "the refresh precedes the reference call that reads the box time")
+        reset = "gcmd_last_box_time_ = std::numeric_limits<double>::quiet_NaN();"
+        self.assertEqual(code.count(reset), 1, "the mission reset clears the box time")
+        self.assertRegex(header, r"double gcmd_last_box_frame_ = -1\.0;",
+                         "the frame stamp the refresh compares against, in the node's header")
+        # validity is sticky across frames: the reference takes no per-frame box flag (a frame
+        # without a box, or one the observer's gate rejects, must not drop the command - the
+        # 2026-12-29 final review found the flag ANDed into it, the two laws alternating on every
+        # tracker dropout), and the 0.5 s is read against the last box's time alone
+        self.assertNotIn("has_box", law_code, "the law reads no per-frame box flag")
+        self.assertRegex(law_code,
+                         r"const bool fresh = std::isfinite\(last_box_time\) &&\s*"
+                         r"now - last_box_time < kGimbalCommandVisionTimeout && now >= last_box_time;",
+                         "fresh: a finite last-box time, not older than the vision timeout, not in the future")
+        # the camera pose's age: /fpv/gimbal's arrival is recorded in its callback (the node's clock),
+        # copied with the pose under the same lock, and gates the command (the bridge stops publishing
+        # the pose when the flight controller's attitude is stale; before this gate the command ran
+        # up to 0.5 s open loop on a frozen camera axis - the final review)
+        self.assertEqual(code.count("gimbal_pose_arrival_ = this->get_clock()->now().seconds();"), 1,
+                         "the pose's arrival time is stamped where the pose is stored")
+        self.assertIn("gimbal_received_ = true;\n        gimbal_pose_arrival_ = this->get_clock()->now().seconds();", code,
+                      "stamped together with the pose's received flag")
+        timer = self.function_text("control_timer_callback")
+        self.assertIn("gimbal_rcvd = gimbal_received_;\n        gimbal_pose_arrival = gimbal_pose_arrival_;\n", timer,
+                      "copied with the pose, under the odom lock")
+        self.assertRegex(header, r"double gimbal_pose_arrival_ = std::numeric_limits<double>::quiet_NaN\(\);",
+                         "no pose seen yet: NaN, which the gate reads as not fresh")
+        # no command where the observer is not stepped (the final check of 2026-12-29: in the capture
+        # hold and the terminal dropout its output is frozen with the terminal rates, and with the
+        # sticky validity the feed-forward slewed the camera on them for 0.5 s): the gate is the
+        # capture latch or the terminal dropout's own condition, and that condition is the one the
+        # dropout branch reads below - one constant, declared before the publish block
+        frozen = "const bool gcmd_frozen = captured_ || (!cache.has_bbox && has_frozen_cmd_ && last_good_range_ < coast_range);"
+        self.assertEqual(code.count(frozen), 1, "the frozen-observer gate, once, in the publish block")
+        self.assertIn(frozen + "\n", timer)
+        self.assertLess(timer.index(frozen), timer.index("const bool gcmd_ok = gref.valid && have_gimbal_pose && !gcmd_frozen &&"),
+                        "the gate precedes the validity that reads it")
+        self.assertEqual(timer.count("const double coast_range = 12.0;"), 1, "the terminal dropout's range, declared once")
+        self.assertLess(timer.index("const double coast_range = 12.0;"), timer.index(frozen),
+                        "... above the publish block")
+        self.assertIn("const bool terminal_dropout = !cache.has_bbox && has_frozen_cmd_ &&\n        (last_good_range_ < coast_range);", timer,
+                      "the dropout branch reads the same three terms the gate reads")
+        # before the observer is active, a frame without a box carries the measured sight line only to
+        # that frame's stamp: the command carries it on to now (the guidance's az_guid is left as it was)
+        self.assertEqual(code.count("double gcmd_az = az_guid, gcmd_el = el_guid;"), 1)
+        self.assertIn("if (!lout.valid && !cache.has_bbox && cache.valid) {\n"
+                      "            const double delay = clamp(now.seconds() - cache.source_time, 0.0, 0.25);\n"
+                      "            gcmd_az = wrapAngle(cache.los_az_world + cache.los_rate * delay);\n"
+                      "            gcmd_el = cache.los_el + cache.los_el_rate * delay;",
+                      code, "the boxless carry, the same formula as the guidance's box branch")
+        self.assertEqual(len(re.findall(r"gcmd_az = |gcmd_el = ", code)), 4, "the carried reference is written in two places only")
+        # the switch without a camera pose: said once at the load (the pose switch is
+        # gimbal.use_gimbal since it moved into the gimbal group: test_gimbal_group)
+        warn = '"gimbal.command_enable is true with gimbal.use_gimbal false: the MISSION gimbal command needs the "'
+        self.assertEqual(code.count(warn), 1)
+        self.assertLess(code.index(warn), code.index("gimbal.command_enable is true with gimbal.use_gimbal false") + 400)
+        self.assertIn("if (gimbal_cmd_enable_ && !use_gimbal_)\n        RCLCPP_WARN(", code)
+        self.assertIn("inline constexpr double kGimbalCommandPoseTimeout = 0.1;", law_code)
+        self.assertRegex(law_code,
+                         r"return std::isfinite\(pose_arrival\) && now - pose_arrival < kGimbalCommandPoseTimeout &&\s*"
+                         r"now >= pose_arrival;",
+                         "the pose gate: a finite arrival, not older than the pose timeout, not in the future")
+        # isolation: the law is the node's alone - the controller, the observer and the limits never
+        # see it (so the goldens cannot), and compute_control's interface is as before
+        for other in (self.CONTROLLER_H, LESO_H, self.GUIDANCE_LIMITS_H):
+            text = other.read_text()
+            self.assertNotIn("gimbal_command.h", text, f"{other.name} must not include the law")
+            self.assertNotIn("GimbalCommand", text, f"{other.name} must not see the law's types")
+        self.assertEqual(node.count("leso_in, own_vel_now, f_axis_now);"), 1, "compute_control's call as before")
+        self.assertIn("std::vector<double> compute_control(const Eigen::Matrix3d& R_b2n, double az_bore, double los_az_err,",
+                      self.CONTROLLER_H.read_text())
+        # the main profile: the command law's keys under gimbal (the block's whole key set and its
+        # other three keys are test_gimbal_group's), the law's values - the command is ON in the
+        # profile (the user's decision of 2026-12-30; the declared default stays off, as the bridge's
+        # switch does) - and the command topic is in the profile's topics exactly when the switch is
+        # on (the topics test asserts that set exactly)
+        gimbal = params.get("gimbal")
+        self.assertIsInstance(gimbal, dict, "config/interceptor_params.yaml: a gimbal block")
+        self.assertTrue({name.split(".", 1)[1] for name, *_ in self.GIMBAL_PARAMETERS} <= set(gimbal),
+                        "the gimbal block carries the command law's five keys")
+        self.assertIs(gimbal["command_enable"], True, "the MISSION gimbal command is on in the profile")
+        self.assertEqual(params["topics"].get("gimbal_command"), "/fpv/gimbal_command", "on the default topic")
+        self.assertEqual(gimbal["tracking_gain"], 3.0, "the profile carries the law's default gain")
+        self.assertEqual(gimbal["error_rate_max"], 15.0 * math.pi / 180.0, "the profile carries the law's error-rate bound")
+        self.assertEqual(gimbal["body_feedforward"], 0.0, "the profile carries the law's default feed-forward")
+        self.assertIs(gimbal["command_require_observer"], False)
+        self.assertEqual((not gimbal["command_enable"]), ("gimbal_command" not in params["topics"]),
+                         "the profile's topics carry the command key exactly when the command is enabled")
+        # the executor's constants: the command's clamp is the bridge's tracking_max_rate (600 deg/s
+        # in both profiles), the vision timeout its los_timeout, and the FOR pairing
+        self.assertIn("inline constexpr double kGimbalCommandRateMax = 600.0 * M_PI / 180.0;", law_code)
+        self.assertIn("inline constexpr double kGimbalCommandVisionTimeout = 0.5;", law_code)
+        self.assertIn("inline constexpr double kGimbalCommandMinProjection = 0.2;", law_code)
+        self.assertIn("inline constexpr double kGimbalCommandPoseTimeout = 0.1;", law_code)
+        if BRIDGE_PARAMETERS is None:
+            return   # no bridge beside this package: its pins are skipped
+        self.assertEqual(params["gimbal"]["gimbal_window_min_deg"], 45.0)
+        for name in BRIDGE_PROFILES:
+            with self.subTest(profile=name):
+                path = BRIDGE_PARAMETERS / name
+                self.assertTrue(path.is_file(), f"{path} is missing")
+                doc = yaml.safe_load(path.read_text())
+                bridge_gimbal = next(iter(doc.values()))["ros__parameters"]["gimbal"]
+                self.assertEqual(bridge_gimbal.get("tracking_max_rate"), 600.0, "kGimbalCommandRateMax, in deg/s")
+                self.assertEqual(bridge_gimbal.get("los_timeout"), 0.5, "kGimbalCommandVisionTimeout")
+                self.assertEqual(bridge_gimbal.get("pitch_mission_max"), 90.0 - params["gimbal"]["gimbal_window_min_deg"],
+                                 "the FOR pairing: gimbal.gimbal_window_min_deg = 90 - gimbal.pitch_mission_max")
+                self.assertIs(bridge_gimbal.get("mission_command_from_interceptor"), True, "the executor takes the command")
+                self.assertEqual(bridge_gimbal.get("command_timeout"), 0.1, "and drops it 0.1 s stale (kGimbalCommandPoseTimeout)")
+
+    # ---- the camera on its gimbal: three parameters moved into the gimbal group (2026-12-30) --------------
+    # (parameter, type, declared default): the defaults are the controller's own members (has_gimbal_,
+    # gimbal_window_min_, gimbal_window_keep_frac_), pinned below
+    GIMBAL_MOUNT = (
+        ("gimbal.use_gimbal", "bool", "false"),
+        ("gimbal.gimbal_window_min_deg", "double", "0.0"),
+        ("gimbal.gimbal_window_keep_frac", "double", "0.5"),
+    )
+    # where they lived until 2026-12-30, and nowhere any more: the node ignores a key it does not
+    # declare without a word, so a profile or a tool still carrying one of these would run the
+    # camera on a fixed mount, or the MISSION window off, and say nothing
+    GIMBAL_MOVED_FROM = ("camera.use_gimbal", "controller.gimbal_window_min_deg",
+                         "controller.gimbal_window_keep_frac")
+
+    def test_gimbal_group(self):
+        """gimbal.use_gimbal / gimbal.gimbal_window_min_deg / gimbal.gimbal_window_keep_frac
+        (2026-12-30, the user's instruction): the camera-on-gimbal parameters moved from the camera
+        and the controller groups into gimbal, where the MISSION command of that gimbal lives - the
+        group in the name changed, the leaf names, the declared defaults and the values did not.
+        Pinned here: the declarations (once each, these defaults, together in the gimbal block after
+        every controller declaration, ahead of the command law, in the order of the profile's block)
+        and their defaults against the controller's own members; each read back exactly once into
+        what uses it (the node's flag, the controller's window setter), the flag loaded before its
+        two readers; the whole gimbal block of the main profile - exactly these three and the
+        command law's five, in that order; the three profiles' values; and the old names gone from
+        the node and from every profile (GIMBAL_MOVED_FROM: an undeclared key is ignored silently).
+        The run-time side of the flag is the start-up test's: with gimbal.use_gimbal overridden to
+        false the command's load warning names this switch."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        code = strip_comments(node)
+        controller = strip_comments(self.CONTROLLER_H.read_text())
+        # declared once each, with these defaults...
+        for name, type_, default in self.GIMBAL_MOUNT:
+            with self.subTest(parameter=name):
+                self.assertEqual(decl.get(name), (type_, default), "declared once, with this default")
+                self.assertEqual(node.count('declare_parameter<%s>("%s"' % (type_, name)), 1)
+        # ...which are the controller's own: a profile that leaves the key out gets the same value
+        self.assertRegex(controller, r"bool has_gimbal_ = false;")
+        self.assertRegex(controller, r"double gimbal_window_min_ = 0\.0;")
+        self.assertRegex(controller, r"double gimbal_window_keep_frac_ = 0\.5;")
+        # read back exactly once each, into what uses them
+        flag_load = 'use_gimbal_ = this->get_parameter("gimbal.use_gimbal").as_bool();'
+        self.assertEqual(code.count(flag_load), 1, "the load writes the node's flag")
+        self.assertEqual(len(re.findall(r"use_gimbal_\s*=(?!=)", code)), 1, "one writer of the flag: the load")
+        self.assertIn('controller_->set_gimbal_window(\n'
+                      '        this->get_parameter("gimbal.gimbal_window_min_deg").as_double(),\n'
+                      '        this->get_parameter("gimbal.gimbal_window_keep_frac").as_double());', code,
+                      "the window pair reaches the controller's window setter")
+        self.assertEqual(code.count("set_gimbal_window("), 1, "one call: the forwarding")
+        for name, *_ in self.GIMBAL_MOUNT:
+            self.assertEqual(code.count('get_parameter("%s")' % name), 1, "%s: read back exactly once" % name)
+        # the flag is loaded before its two readers: the controller's and the command's load warning
+        load = strip_comments(self.function_text("load_parameters"))
+        self.assertLess(load.index(flag_load), load.index("controller_->set_gimbal(use_gimbal_);"))
+        self.assertLess(load.index(flag_load), load.index("if (gimbal_cmd_enable_ && !use_gimbal_)"))
+        # declared together in the gimbal block - after every controller declaration - ahead of the
+        # command law, in the order of the profile's block
+        declared_at = lambda name: node.index('declare_parameter<%s>("%s"' % (decl[name][0], name))
+        last_controller = max(m.start() for m in DECLARE.finditer(node) if m.group(2).startswith("controller."))
+        group = self.GIMBAL_MOUNT + self.GIMBAL_PARAMETERS
+        at = [declared_at(name) for name, *_ in group]
+        self.assertEqual(at, sorted(at), "gimbal.use_gimbal, the window pair, then the command law's five")
+        self.assertGreater(at[0], last_controller, "the three left the controller block for the gimbal block")
+        # the main profile's gimbal block: exactly these eight keys, in that order
+        block = yaml.safe_load(YAML.read_text())["interceptor_node"]["ros__parameters"]["gimbal"]
+        self.assertEqual(list(block), [name.split(".", 1)[1] for name, *_ in group],
+                         "the gimbal block carries the camera's three and the command law's five, in this order")
+        # the values, in the three profiles
+        real = dict(leaves(yaml.safe_load(YAML.read_text())["interceptor_node"]["ros__parameters"]))
+        harness = dict(leaves(yaml.safe_load(HARNESS_PROFILE.read_text())["interceptor_node"]["ros__parameters"]))
+        bench = dict(leaves(yaml.safe_load(BENCH_PROFILE.read_text())["interceptor_node"]["ros__parameters"]))
+        self.assertIs(real["gimbal.use_gimbal"], True, "the real machine's camera sits on the gimbal")
+        self.assertEqual(real["gimbal.gimbal_window_min_deg"], 45.0,
+                         "paired with both bridge profiles' pitch_mission_max (test_gimbal_command_settings)")
+        self.assertEqual(real["gimbal.gimbal_window_keep_frac"], 0.5)
+        self.assertIs(harness["gimbal.use_gimbal"], True)
+        self.assertEqual(harness["gimbal.gimbal_window_min_deg"], 20.0, "the harness profile's own window, as it was")
+        self.assertEqual(harness["gimbal.gimbal_window_keep_frac"], 0.5)
+        self.assertIs(bench["gimbal.use_gimbal"], True)
+        self.assertNotIn("gimbal.gimbal_window_min_deg", bench, "the bench profile leaves the window at its default: off")
+        self.assertNotIn("gimbal.gimbal_window_keep_frac", bench)
+        # the old names survive nowhere - in the node, in every profile - and the two groups they
+        # left carry no key of the gimbal block
+        for old in self.GIMBAL_MOVED_FROM:
+            with self.subTest(old=old):
+                self.assertNotIn('"%s"' % old, node, "the node neither declares nor reads it")
+                for path, keys in ((YAML, real), (HARNESS_PROFILE, harness), (BENCH_PROFILE, bench)):
+                    self.assertNotIn(old, keys, "%s still carries it: the node would ignore it silently" % path.name)
+        for path in (YAML, HARNESS_PROFILE, BENCH_PROFILE):
+            doc = yaml.safe_load(path.read_text())["interceptor_node"]["ros__parameters"]
+            for group_name in ("camera", "controller"):
+                self.assertFalse(set(doc.get(group_name, {})) & set(block),
+                                 "%s: the %s block still carries a key of the gimbal block" % (path.name, group_name))
 
 
 if __name__ == "__main__":
